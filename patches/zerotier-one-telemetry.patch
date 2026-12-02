@@ -1,0 +1,58 @@
+diff --git a/nonfree/controller/EmbeddedNetworkController.cpp b/nonfree/controller/EmbeddedNetworkController.cpp
+--- a/nonfree/controller/EmbeddedNetworkController.cpp
++++ b/nonfree/controller/EmbeddedNetworkController.cpp
+@@ -968,7 +968,7 @@
+ 		OSUtils::ztsnprintf(
+ 			tmp,
+ 			sizeof(tmp),
+-			"{\n\t\"controller\": true,\n\t\"apiVersion\": %d,\n\t\"clock\": %llu,\n\t\"databaseReady\": %s\n}\n",
++			"{\n\t\"controller\": true,\n\t\"apiVersion\": %d,\n\t\"clock\": %llu,\n\t\"databaseReady\": %s,\n\t\"telemetryExtended\": true\n}\n",
+ 			ZT_NETCONF_CONTROLLER_API_VERSION,
+ 			(unsigned long long)OSUtils::now(),
+ 			dbOk ? "true" : "false");
+@@ -1233,11 +1233,25 @@
+ 		if (_db.get(nwid, network, memTmp)) {
+ 			uint64_t authorizedCount = 0;
+ 			uint64_t totalCount = memTmp.size();
++			const int64_t now = OSUtils::now();
++			std::lock_guard<std::mutex> msl(_memberStatus_l);
+ 			for (auto m = memTmp.begin(); m != memTmp.end(); ++m) {
+ 				bool a = OSUtils::jsonBool((*m)["authorized"], 0);
+ 				if (a) {
+ 					authorizedCount++;
+ 				}
++				std::string midStr = OSUtils::jsonString((*m)["id"], "");
++				if (midStr.length() == 10) {
++					auto it = _memberStatus.find(_MemberStatusKey(nwid, Utils::hexStrToU64(midStr.c_str())));
++					if (it != _memberStatus.end()) {
++						(*m)["lastRequestTime"] = it->second.lastRequestTime;
++						(*m)["controllerOnline"] = it->second.online(now);
++					}
++					else {
++						(*m)["lastRequestTime"] = 0;
++						(*m)["controllerOnline"] = false;
++					}
++				}
+ 			}
+ 
+ 			meta["totalCount"] = totalCount;
+@@ -1272,6 +1286,19 @@
+ 			res.status = 404;
+ 			return;
+ 		}
++		{
++			const int64_t now = OSUtils::now();
++			std::lock_guard<std::mutex> msl(_memberStatus_l);
++			auto it = _memberStatus.find(_MemberStatusKey(nwid, memid));
++			if (it != _memberStatus.end()) {
++				member["lastRequestTime"] = it->second.lastRequestTime;
++				member["controllerOnline"] = it->second.online(now);
++			}
++			else {
++				member["lastRequestTime"] = 0;
++				member["controllerOnline"] = false;
++			}
++		}
+ 
+ 		setContent(req, res, member.dump());
+ 	};

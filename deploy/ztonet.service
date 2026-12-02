@@ -1,0 +1,25 @@
+[Unit]
+Description=ZTONET — 高性能原生 ZeroTierOne 控制器管理平台
+Documentation=https://github.com/KingwithQueen/ZTONET
+After=network-online.target zerotier-one.service
+Wants=network-online.target zerotier-one.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=-/etc/ztonet/ztonet.env
+WorkingDirectory=/var/lib/ztonet
+ExecStart=/usr/local/bin/ztonet serve
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65535
+
+# 安全加固（需保留对 /var/lib/ztonet 与 /var/lib/zerotier-one 的读写访问以支持 authtoken/planet/备份）
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ztonet /var/lib/zerotier-one
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
