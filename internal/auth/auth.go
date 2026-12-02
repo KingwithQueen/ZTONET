@@ -34,24 +34,30 @@ const (
 	OrgRoleReadOnly = "READ_ONLY"
 )
 
+const (
+	AdminScopeAll      = "ALL"
+	AdminScopeSelected = "SELECTED"
+)
+
 // User represents an authenticated ZTONET account.
 type User struct {
-	ID               string  `json:"id"`
-	Username         string  `json:"username"`
-	Name             string  `json:"name"`
-	Email            string  `json:"email"`
-	Role             string  `json:"role"`
-	IsActive         bool    `json:"isActive"`
-	EmailVerified    bool    `json:"emailVerified"`
-	UserGroupID      *int64  `json:"userGroupId"`
-	ExpiresAt        *string `json:"expiresAt"`
-	TwoFactorEnabled bool    `json:"twoFactorEnabled"`
-	OIDCProvider     string  `json:"oidcProvider,omitempty"`
-	LastLoginAt      *string `json:"lastLoginAt"`
-	UILayout         string  `json:"uiLayout"`
-	UITheme          string  `json:"uiTheme"`
-	OptionsJSON      string  `json:"-"`
-	CreatedAt        string  `json:"createdAt"`
+	ID                string  `json:"id"`
+	Username          string  `json:"username"`
+	Name              string  `json:"name"`
+	Email             string  `json:"email"`
+	Role              string  `json:"role"`
+	AdminNetworkScope string  `json:"adminNetworkScope"`
+	IsActive          bool    `json:"isActive"`
+	EmailVerified     bool    `json:"emailVerified"`
+	UserGroupID       *int64  `json:"userGroupId"`
+	ExpiresAt         *string `json:"expiresAt"`
+	TwoFactorEnabled  bool    `json:"twoFactorEnabled"`
+	OIDCProvider      string  `json:"oidcProvider,omitempty"`
+	LastLoginAt       *string `json:"lastLoginAt"`
+	UILayout          string  `json:"uiLayout"`
+	UITheme           string  `json:"uiTheme"`
+	OptionsJSON       string  `json:"-"`
+	CreatedAt         string  `json:"createdAt"`
 }
 
 func (u *User) IsSuperAdmin() bool { return u != nil && u.Role == RoleSuperAdmin }
@@ -59,6 +65,22 @@ func (u *User) IsAdminOrAbove() bool {
 	return u != nil && (u.Role == RoleSuperAdmin || u.Role == RoleAdmin)
 }
 func (u *User) IsReadOnly() bool { return u != nil && u.Role == RoleReadOnly }
+
+// HasGlobalNetworkScope returns true for SUPER_ADMIN and ADMIN accounts with ALL network scope.
+func (u *User) HasGlobalNetworkScope() bool {
+	if u == nil {
+		return false
+	}
+	if u.Role == RoleSuperAdmin {
+		return true
+	}
+	return u.Role == RoleAdmin && u.AdminNetworkScope != AdminScopeSelected
+}
+
+// IsScopedAdmin returns true for ADMIN accounts restricted to designated virtual networks.
+func (u *User) IsScopedAdmin() bool {
+	return u != nil && u.Role == RoleAdmin && u.AdminNetworkScope == AdminScopeSelected
+}
 
 // CanManageTargetUser enforces the unique SuperAdmin hierarchy:
 //   - SUPER_ADMIN can manage ADMIN, USER, READ_ONLY (never delete self).
@@ -121,12 +143,26 @@ func CheckNetworkAccess(ctx context.Context, store *db.Store, actor *User, nwid 
 		OrgID:    orgID.String,
 	}
 
-	// SuperAdmin and Admin have full platform oversight.
-	if actor.IsAdminOrAbove() {
+	// SuperAdmin and global-scope Admin have full platform oversight.
+	if actor.HasGlobalNetworkScope() {
 		acc.CanRead = true
 		acc.CanWrite = true
 		acc.CanAdmin = true
 		return acc, nil
+	}
+
+	// Scoped Admin has full admin rights on explicitly assigned virtual networks.
+	if actor.IsScopedAdmin() {
+		var assigned int
+		if err := store.DB.QueryRowContext(ctx,
+			`SELECT 1 FROM admin_managed_networks WHERE user_id = ? AND nwid = ?`,
+			actor.ID, nwid,
+		).Scan(&assigned); err == nil && assigned == 1 {
+			acc.CanRead = true
+			acc.CanWrite = true
+			acc.CanAdmin = true
+			return acc, nil
+		}
 	}
 
 	// Organization network
@@ -167,7 +203,7 @@ func CheckNetworkAccess(ctx context.Context, store *db.Store, actor *User, nwid 
 // GetUserByID fetches a user record by ID.
 func GetUserByID(ctx context.Context, store *db.Store, id string) (*User, error) {
 	return scanUser(store.DB.QueryRowContext(ctx, `
-		SELECT id, username, name, email, role, is_active, email_verified,
+		SELECT id, username, name, email, role, admin_network_scope, is_active, email_verified,
 		       user_group_id, expires_at, two_factor_enabled, oidc_provider,
 		       last_login_at, ui_layout, ui_theme, options_json, created_at
 		FROM users WHERE id = ?
@@ -180,12 +216,15 @@ func scanUser(row *sql.Row) (*User, error) {
 	var grpID sql.NullInt64
 	var exp, lastLogin sql.NullString
 	err := row.Scan(
-		&u.ID, &u.Username, &u.Name, &u.Email, &u.Role,
+		&u.ID, &u.Username, &u.Name, &u.Email, &u.Role, &u.AdminNetworkScope,
 		&activeInt, &verifiedInt, &grpID, &exp, &tfaInt,
 		&u.OIDCProvider, &lastLogin, &u.UILayout, &u.UITheme, &u.OptionsJSON, &u.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if u.AdminNetworkScope != AdminScopeSelected {
+		u.AdminNetworkScope = AdminScopeAll
 	}
 	u.IsActive = activeInt == 1
 	u.EmailVerified = verifiedInt == 1

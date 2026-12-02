@@ -257,7 +257,7 @@ func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request) {
 
 	// Quota & permission checks
 	if req.OrganizationID != "" {
-		if !u.IsAdminOrAbove() {
+		if !u.HasGlobalNetworkScope() {
 			var orgRole string
 			err := s.store.DB.QueryRow(`SELECT role FROM organization_members WHERE organization_id = ? AND user_id = ?`, req.OrganizationID, u.ID).Scan(&orgRole)
 			if err != nil || orgRole == auth.OrgRoleReadOnly {
@@ -832,7 +832,7 @@ func (s *Server) handleTransferNetwork(w http.ResponseWriter, r *http.Request) {
 
 	var orgArg any
 	if req.OrganizationID != "" {
-		if !u.IsAdminOrAbove() {
+		if !u.HasGlobalNetworkScope() {
 			var orgRole string
 			err := s.store.DB.QueryRow(`SELECT role FROM organization_members WHERE organization_id = ? AND user_id = ?`, req.OrganizationID, u.ID).Scan(&orgRole)
 			if err != nil || (orgRole != auth.OrgRoleOwner && orgRole != auth.OrgRoleAdmin) {
@@ -843,7 +843,7 @@ func (s *Server) handleTransferNetwork(w http.ResponseWriter, r *http.Request) {
 		orgArg = req.OrganizationID
 	}
 	authorID := acc.AuthorID
-	if req.AuthorID != "" && u.IsAdminOrAbove() {
+	if req.AuthorID != "" && u.HasGlobalNetworkScope() {
 		authorID = req.AuthorID
 	}
 	if authorID == "" {
@@ -1076,8 +1076,12 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 // --- Helpers ---
 
 func accessibleNetworksSQL(u *auth.User) (string, []any) {
-	if u.IsAdminOrAbove() {
+	if u.HasGlobalNetworkScope() {
 		return "1=1", nil
+	}
+	if u.IsScopedAdmin() {
+		return "(n.nwid IN (SELECT nwid FROM admin_managed_networks WHERE user_id = ?) OR (n.author_id = ? AND n.organization_id IS NULL) OR n.organization_id IN (SELECT organization_id FROM organization_members WHERE user_id = ?))",
+			[]any{u.ID, u.ID, u.ID}
 	}
 	return "(n.author_id = ? AND n.organization_id IS NULL) OR n.organization_id IN (SELECT organization_id FROM organization_members WHERE user_id = ?)",
 		[]any{u.ID, u.ID}

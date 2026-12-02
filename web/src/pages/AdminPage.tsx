@@ -1,18 +1,22 @@
 // Copyright (C) 2026 ZTONET Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowRightLeft,
   Crown,
   Database,
   Download,
+  Eye,
   Globe,
   HardDrive,
   Mail,
+  Network as NetworkIcon,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   Settings,
   Shield,
@@ -23,6 +27,8 @@ import {
 import {
   ConnectionStatus,
   ControllerHealth,
+  MailTemplateItem,
+  NetworkBrief,
   STATUS_LABELS,
   User,
   UserRole,
@@ -36,6 +42,7 @@ type AdminTab = 'users' | 'controller' | 'planet' | 'logs' | 'system' | 'backup'
 
 export function AdminPage({ user, onUserRefresh }: { user: User; onUserRefresh: () => void }) {
   const isSuper = user.role === 'SUPER_ADMIN';
+  const hasGlobalScope = isSuper || user.adminNetworkScope !== 'SELECTED';
   const [tab, setTab] = useState<AdminTab>('users');
 
   return (
@@ -45,8 +52,10 @@ export function AdminPage({ user, onUserRefresh }: { user: User; onUserRefresh: 
           <h1 className="page-title">系统管理控制台</h1>
           <p className="page-desc">
             {isSuper
-              ? '您当前为系统唯一超级管理员，拥有全部权限（含管理员任免、控制器核心配置、自定义 Planet 与数据恢复）'
-              : '您当前为管理员，可管理普通用户、邀请链接、日志与备份（管理员任免及核心系统配置仅限超级管理员）'}
+              ? '您当前为系统唯一超级管理员，拥有全部权限（含管理员任免、管理员管辖网络范围、控制器核心配置、自定义 Planet 与数据恢复）'
+              : hasGlobalScope
+                ? '您当前为全局管理员，可管理全部虚拟网络、普通用户、配额组、邮件模板、日志与备份（管理员任免及核心系统配置仅限超级管理员）'
+                : '您当前为指定网络范围的受限管理员，仅可管辖超级管理员为您分配的虚拟网络以及普通用户与配额组'}
           </p>
         </div>
         <RoleBadge role={user.role} />
@@ -74,51 +83,114 @@ export function AdminPage({ user, onUserRefresh }: { user: User; onUserRefresh: 
       </div>
 
       {tab === 'users' && <AdminUsersTab currentUser={user} isSuper={isSuper} onUserRefresh={onUserRefresh} />}
-      {tab === 'controller' && <AdminControllerTab isSuper={isSuper} />}
+      {tab === 'controller' && <AdminControllerTab isSuper={isSuper} hasGlobalScope={hasGlobalScope} />}
       {tab === 'planet' && <AdminPlanetTab isSuper={isSuper} />}
       {tab === 'logs' && <AdminLogsTab isSuper={isSuper} />}
-      {tab === 'system' && <AdminSystemTab isSuper={isSuper} onSettingsSaved={onUserRefresh} />}
-      {tab === 'backup' && <AdminBackupTab isSuper={isSuper} />}
+      {tab === 'system' && <AdminSystemTab isSuper={isSuper} hasGlobalScope={hasGlobalScope} onSettingsSaved={onUserRefresh} />}
+      {tab === 'backup' && <AdminBackupTab isSuper={isSuper} hasGlobalScope={hasGlobalScope} />}
     </div>
   );
+}
+
+interface AdminUserRow {
+  id: string;
+  username: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  adminNetworkScope: 'ALL' | 'SELECTED';
+  managedNetworkIds: string[];
+  isActive: boolean;
+  twoFactorEnabled: boolean;
+  userGroupId?: number | null;
+  userGroupName: string;
+  networkCount: number;
+  lastLoginAt: string;
+  expiresAt: string;
+}
+
+interface AdminGroupRow {
+  id: number;
+  name: string;
+  description: string;
+  maxNetworks: number;
+  unlimited?: boolean;
+  isDefault: boolean;
+  userCount: number;
 }
 
 // ===== Tab 1: Users, Roles (Unique SuperAdmin -> Admin -> User), Groups & Invites =====
 function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: User; isSuper: boolean; onUserRefresh: () => void }) {
   const { push } = useToast();
-  const [users, setUsers] = useState<{ id: string; username: string; name: string; email: string; role: UserRole; isActive: boolean; twoFactorEnabled: boolean; userGroupId?: number | null; userGroupName: string; networkCount: number; lastLoginAt: string; expiresAt: string }[]>([]);
-  const [groups, setGroups] = useState<{ id: number; name: string; maxNetworks: number; isDefault: boolean; userCount: number }[]>([]);
-  const [invites, setInvites] = useState<{ id: number; email: string; role: string; url: string; usedCount: number; maxUses: number; expiresAt: string }[]>([]);
+  const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [groups, setGroups] = useState<AdminGroupRow[]>([]);
+  const [invites, setInvites] = useState<{ id: number; email: string; role: string; userGroupName?: string; url: string; usedCount: number; maxUses: number; expiresAt: string }[]>([]);
+  const [allNetworks, setAllNetworks] = useState<NetworkBrief[]>([]);
 
   const [showCreate, setShowCreate] = useState(false);
-  const [nu, setNu] = useState({ username: '', name: '', email: '', password: '', role: 'USER' });
+  const [nu, setNu] = useState<{
+    username: string;
+    name: string;
+    email: string;
+    password: string;
+    role: UserRole;
+    userGroupId: string;
+    adminNetworkScope: 'ALL' | 'SELECTED';
+    managedNetworkIds: string[];
+  }>({
+    username: '',
+    name: '',
+    email: '',
+    password: '',
+    role: 'USER',
+    userGroupId: '',
+    adminNetworkScope: 'ALL',
+    managedNetworkIds: [],
+  });
+
+  // Admin network scope modal (SuperAdmin only)
+  const [scopeUser, setScopeUser] = useState<AdminUserRow | null>(null);
+  const [scopeMode, setScopeMode] = useState<'ALL' | 'SELECTED'>('ALL');
+  const [scopeSelected, setScopeSelected] = useState<string[]>([]);
+  const [scopeQuery, setScopeQuery] = useState('');
+
+  // Edit user group modal
+  const [editGrp, setEditGrp] = useState<{ id: number; name: string; description: string; maxNetworks: number; isDefault: boolean } | null>(null);
 
   const [showTransfer, setShowTransfer] = useState(false);
   const [transferTarget, setTransferTarget] = useState('');
   const [transferPass, setTransferPass] = useState('');
 
   const [grpName, setGrpName] = useState('');
-  const [grpMax, setGrpMax] = useState(10);
+  const [grpMax, setGrpMax] = useState<number>(10);
 
   const [invEmail, setInvEmail] = useState('');
   const [invRole, setInvRole] = useState('USER');
+  const [invGroupId, setInvGroupId] = useState('');
   const [invMax, setInvMax] = useState(1);
   const [invMail, setInvMail] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const [uRes, gRes, iRes] = await Promise.all([
-        api<{ users: typeof users }>('/api/admin/users'),
-        api<{ groups: typeof groups }>('/api/admin/groups'),
+      const reqs: Promise<any>[] = [
+        api<{ users: AdminUserRow[] }>('/api/admin/users'),
+        api<{ groups: AdminGroupRow[] }>('/api/admin/groups'),
         api<{ invites: typeof invites }>('/api/admin/invites'),
-      ]);
-      setUsers(uRes.users || []);
-      setGroups(gRes.groups || []);
-      setInvites(iRes.invites || []);
+      ];
+      if (isSuper) {
+        reqs.push(api<{ networks: NetworkBrief[] }>('/api/admin/networks-summary'));
+      }
+      const results = await Promise.all(reqs);
+      setUsers(results[0].users || []);
+      setGroups(results[1].groups || []);
+      setInvites(results[2].invites || []);
+      if (isSuper && results[3]) {
+        setAllNetworks(results[3].networks || []);
+      }
     } catch (e) {
       push((e as Error).message, 'err');
     }
-  }, [push]);
+  }, [isSuper, push]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -128,6 +200,48 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
     try {
       await api(`/api/admin/users/${id}/role`, { method: 'PUT', body: { role } });
       push(`已将 ${uname} 设为${label}`, 'ok');
+      load();
+    } catch (e) {
+      push((e as Error).message, 'err');
+    }
+  };
+
+  const changeUserGroup = async (id: string, groupIdStr: string) => {
+    const gid = groupIdStr ? Number(groupIdStr) : 0;
+    try {
+      await api(`/api/admin/users/${id}`, { method: 'PUT', body: { userGroupId: gid } });
+      push('用户所属配额组已更新', 'ok');
+      load();
+    } catch (e) {
+      push((e as Error).message, 'err');
+    }
+  };
+
+  const openScopeModal = (u: AdminUserRow) => {
+    setScopeUser(u);
+    setScopeMode(u.adminNetworkScope === 'SELECTED' ? 'SELECTED' : 'ALL');
+    setScopeSelected(u.managedNetworkIds || []);
+    setScopeQuery('');
+  };
+
+  const toggleScopeNet = (nwid: string) => {
+    setScopeSelected((prev) => (prev.includes(nwid) ? prev.filter((x) => x !== nwid) : [...prev, nwid]));
+  };
+
+  const saveNetworkScope = async () => {
+    if (!scopeUser) return;
+    try {
+      await api(`/api/admin/users/${scopeUser.id}/network-scope`, {
+        method: 'PUT',
+        body: { scope: scopeMode, networkIds: scopeMode === 'SELECTED' ? scopeSelected : [] },
+      });
+      push(
+        scopeMode === 'ALL'
+          ? `已将管理员「${scopeUser.name}」设为管辖全部虚拟网络`
+          : `已更新管理员「${scopeUser.name}」的管辖范围（${scopeSelected.length} 个虚拟网络）`,
+        'ok',
+      );
+      setScopeUser(null);
       load();
     } catch (e) {
       push((e as Error).message, 'err');
@@ -169,10 +283,24 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
   const createUser = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api('/api/admin/users', { method: 'POST', body: nu });
+      const payload: Record<string, any> = {
+        username: nu.username,
+        name: nu.name,
+        email: nu.email,
+        password: nu.password,
+        role: nu.role,
+      };
+      if ((nu.role === 'USER' || nu.role === 'READ_ONLY') && nu.userGroupId) {
+        payload.userGroupId = Number(nu.userGroupId);
+      }
+      if (isSuper && nu.role === 'ADMIN') {
+        payload.adminNetworkScope = nu.adminNetworkScope;
+        payload.managedNetworkIds = nu.adminNetworkScope === 'SELECTED' ? nu.managedNetworkIds : [];
+      }
+      await api('/api/admin/users', { method: 'POST', body: payload });
       push('用户创建成功', 'ok');
       setShowCreate(false);
-      setNu({ username: '', name: '', email: '', password: '', role: 'USER' });
+      setNu({ username: '', name: '', email: '', password: '', role: 'USER', userGroupId: '', adminNetworkScope: 'ALL', managedNetworkIds: [] });
       load();
     } catch (e) {
       push((e as Error).message, 'err');
@@ -200,10 +328,33 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
   const createGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!grpName.trim()) return;
+    const maxVal = Number.isFinite(Number(grpMax)) ? Math.max(0, Math.floor(Number(grpMax))) : 0;
     try {
-      await api('/api/admin/groups', { method: 'POST', body: { name: grpName.trim(), maxNetworks: Number(grpMax) } });
+      await api('/api/admin/groups', { method: 'POST', body: { name: grpName.trim(), maxNetworks: maxVal } });
       setGrpName('');
-      push('用户组已创建', 'ok');
+      push(maxVal === 0 ? '无限制用户组已创建' : '用户组已创建', 'ok');
+      load();
+    } catch (e) {
+      push((e as Error).message, 'err');
+    }
+  };
+
+  const saveEditGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editGrp || !editGrp.name.trim()) return;
+    const maxVal = Number.isFinite(Number(editGrp.maxNetworks)) ? Math.max(0, Math.floor(Number(editGrp.maxNetworks))) : 0;
+    try {
+      await api(`/api/admin/groups/${editGrp.id}`, {
+        method: 'PUT',
+        body: {
+          name: editGrp.name.trim(),
+          description: editGrp.description.trim(),
+          maxNetworks: maxVal,
+          isDefault: editGrp.isDefault,
+        },
+      });
+      push('用户组已更新', 'ok');
+      setEditGrp(null);
       load();
     } catch (e) {
       push((e as Error).message, 'err');
@@ -215,7 +366,14 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
     try {
       await api('/api/admin/invites', {
         method: 'POST',
-        body: { email: invEmail, role: invRole, maxUses: Number(invMax) || 1, expiresDays: 7, sendMail: invMail },
+        body: {
+          email: invEmail,
+          role: invRole,
+          userGroupId: invGroupId ? Number(invGroupId) : null,
+          maxUses: Number(invMax) || 1,
+          expiresDays: 7,
+          sendMail: invMail,
+        },
       });
       setInvEmail('');
       push('注册邀请链接已生成', 'ok');
@@ -225,11 +383,19 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
     }
   };
 
+  const filteredScopeNetworks = useMemo(() => {
+    const q = scopeQuery.trim().toLowerCase();
+    if (!q) return allNetworks;
+    return allNetworks.filter(
+      (n) => n.name.toLowerCase().includes(q) || n.nwid.toLowerCase().includes(q) || n.orgName.toLowerCase().includes(q),
+    );
+  }, [allNetworks, scopeQuery]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div className="toolbar">
         <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-          权限层级：<strong>唯一超级管理员</strong> &gt; <strong>管理员</strong> &gt; <strong>普通用户</strong> &gt; <strong>只读用户</strong>
+          权限层级：<strong>唯一超级管理员</strong> &gt; <strong>管理员（可限管辖网络）</strong> &gt; <strong>普通用户</strong> &gt; <strong>只读用户</strong>
         </div>
         <div className="toolbar-group">
           {isSuper && (
@@ -250,6 +416,7 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
               <tr>
                 <th>用户</th>
                 <th>角色</th>
+                <th>配额组 / 管辖网络范围</th>
                 <th>状态 / 2FA</th>
                 <th>个人网络</th>
                 <th>最近登录</th>
@@ -269,6 +436,41 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
                       <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>@{u.username} · {u.email}</div>
                     </td>
                     <td><RoleBadge role={u.role} /></td>
+                    <td>
+                      {u.role === 'SUPER_ADMIN' ? (
+                        <span className="badge badge-warn">全部虚拟网络（不受限）</span>
+                      ) : u.role === 'ADMIN' ? (
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          {u.adminNetworkScope === 'SELECTED' ? (
+                            <span className="badge badge-warn">指定 {u.managedNetworkIds?.length || 0} 个网络</span>
+                          ) : (
+                            <span className="badge badge-info">全部虚拟网络</span>
+                          )}
+                          {isSuper && (
+                            <button className="btn btn-ghost btn-sm" style={{ padding: '2px 7px', fontSize: 12 }} onClick={() => openScopeModal(u)}>
+                              <NetworkIcon size={12} /> 配置
+                            </button>
+                          )}
+                        </div>
+                      ) : canEdit ? (
+                        <select
+                          className="select input-sm"
+                          style={{ maxWidth: 185 }}
+                          value={u.userGroupId ?? ''}
+                          onChange={(e) => changeUserGroup(u.id, e.target.value)}
+                          title="修改用户配额组"
+                        >
+                          <option value="">未分组（不限）</option>
+                          {groups.map((g) => (
+                            <option key={g.id} value={g.id}>
+                              {g.name}（{g.maxNetworks <= 0 ? '无限制' : `上限 ${g.maxNetworks}`}）
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{u.userGroupName || '未分组'}</span>
+                      )}
+                    </td>
                     <td>
                       <span className={`badge ${u.isActive ? 'badge-ok' : 'badge-danger'}`}>{u.isActive ? '正常' : '已停用'}</span>
                       {u.twoFactorEnabled && <span className="badge badge-info" style={{ marginLeft: 5 }}>2FA</span>}
@@ -321,23 +523,65 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
         <div className="card">
           <div className="card-header"><h2 className="card-title">用户配额组</h2></div>
           <div className="card-body">
-            <form onSubmit={createGroup} style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-              <input className="input input-sm" placeholder="组名称" value={grpName} onChange={(e) => setGrpName(e.target.value)} />
-              <input className="input input-sm mono" style={{ width: 95 }} type="number" min={1} value={grpMax} onChange={(e) => setGrpMax(Number(e.target.value))} title="最大网络数" />
+            <form onSubmit={createGroup} style={{ display: 'flex', gap: 8, marginBottom: 6 }}>
+              <input className="input input-sm" placeholder="组名称（如 VIP 无限制组）" value={grpName} onChange={(e) => setGrpName(e.target.value)} />
+              <input
+                className="input input-sm mono"
+                style={{ width: 110 }}
+                type="number"
+                min={0}
+                value={grpMax}
+                onChange={(e) => setGrpMax(Number(e.target.value))}
+                title="个人网络数量上限，填 0 表示无限制"
+                placeholder="0=无限制"
+              />
               <button className="btn btn-primary btn-sm" type="submit">添加</button>
             </form>
+            <div className="field-hint" style={{ marginBottom: 12 }}>
+              个人网络数量上限设为 <code className="mono">0</code> 表示<strong>无限制</strong>（允许该组普通用户创建任意数量个人网络）。
+            </div>
             <table className="table">
-              <thead><tr><th>组名</th><th>个人网络上限</th><th>人数</th><th></th></tr></thead>
+              <thead><tr><th>组名</th><th>个人网络上限</th><th>人数</th><th style={{ textAlign: 'right' }}>操作</th></tr></thead>
               <tbody>
                 {groups.map((g) => (
                   <tr key={g.id}>
-                    <td><strong>{g.name}</strong> {g.isDefault && <span className="badge badge-ok">默认</span>}</td>
-                    <td className="mono">{g.maxNetworks}</td>
+                    <td>
+                      <strong>{g.name}</strong> {g.isDefault && <span className="badge badge-ok">默认</span>}
+                    </td>
+                    <td>
+                      {g.maxNetworks <= 0 ? (
+                        <span className="badge badge-ok">无限制 (0)</span>
+                      ) : (
+                        <span className="mono">{g.maxNetworks}</span>
+                      )}
+                    </td>
                     <td>{g.userCount}</td>
                     <td style={{ textAlign: 'right' }}>
-                      {!g.isDefault && (
-                        <button className="btn btn-ghost btn-sm" style={{ color: 'var(--danger)' }} onClick={async () => { await api(`/api/admin/groups/${g.id}`, { method: 'DELETE' }); load(); }}>删</button>
-                      )}
+                      <div style={{ display: 'inline-flex', gap: 4 }}>
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setEditGrp({ id: g.id, name: g.name, description: g.description || '', maxNetworks: g.maxNetworks, isDefault: g.isDefault })}
+                        >
+                          <Pencil size={12} /> 编辑
+                        </button>
+                        {!g.isDefault && (
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            style={{ color: 'var(--danger)' }}
+                            onClick={async () => {
+                              try {
+                                await api(`/api/admin/groups/${g.id}`, { method: 'DELETE' });
+                                push('用户组已删除', 'ok');
+                                load();
+                              } catch (err) {
+                                push((err as Error).message, 'err');
+                              }
+                            }}
+                          >
+                            删
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -349,24 +593,37 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
         <div className="card">
           <div className="card-header"><h2 className="card-title">系统注册邀请链接</h2></div>
           <div className="card-body">
-            <form onSubmit={createInvite} style={{ display: 'grid', gridTemplateColumns: '1fr auto auto auto', gap: 6, marginBottom: 10 }}>
-              <input className="input input-sm" placeholder="限定邮箱（可选）" value={invEmail} onChange={(e) => setInvEmail(e.target.value)} />
-              <select className="select input-sm" value={invRole} onChange={(e) => setInvRole(e.target.value)}>
-                <option value="USER">普通用户</option>
-                <option value="READ_ONLY">只读</option>
-              </select>
-              <input className="input input-sm mono" style={{ width: 64 }} type="number" min={1} value={invMax} onChange={(e) => setInvMax(Number(e.target.value))} title="可用次数" />
-              <button className="btn btn-primary btn-sm" type="submit">生成</button>
+            <form onSubmit={createInvite} style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto auto', gap: 6 }}>
+                <input className="input input-sm" placeholder="限定邮箱（可选）" value={invEmail} onChange={(e) => setInvEmail(e.target.value)} />
+                <select className="select input-sm" value={invRole} onChange={(e) => setInvRole(e.target.value)}>
+                  <option value="USER">普通用户</option>
+                  <option value="READ_ONLY">只读</option>
+                </select>
+                <input className="input input-sm mono" style={{ width: 64 }} type="number" min={1} value={invMax} onChange={(e) => setInvMax(Number(e.target.value))} title="可用次数" />
+              </div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <select className="select input-sm" style={{ flex: 1, minWidth: 160 }} value={invGroupId} onChange={(e) => setInvGroupId(e.target.value)}>
+                  <option value="">用户组：跟随默认配额组</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}（{g.maxNetworks <= 0 ? '无限制' : `上限 ${g.maxNetworks}`}）
+                    </option>
+                  ))}
+                </select>
+                <button className="btn btn-primary btn-sm" type="submit">生成邀请</button>
+              </div>
             </form>
             <label className="checkbox-row" style={{ marginBottom: 10, fontSize: 12 }}>
               <input type="checkbox" checked={invMail} onChange={(e) => setInvMail(e.target.checked)} />
-              <span>同时发送 SMTP 邮件（需填写邮箱）</span>
+              <span>同时发送 SMTP 邮件（需填写邮箱，使用自定义邮件模板）</span>
             </label>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {invites.map((iv) => (
-                <div key={iv.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, padding: '5px 8px', background: 'var(--bg-subtle)', borderRadius: 6 }}>
+                <div key={iv.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, padding: '5px 8px', background: 'var(--bg-subtle)', borderRadius: 6, gap: 8 }}>
                   <CopyMono value={iv.url} />
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+                    {iv.userGroupName && <span className="badge badge-info">{iv.userGroupName}</span>}
                     <span style={{ color: 'var(--text-muted)' }}>{iv.usedCount}/{iv.maxUses}</span>
                     <button className="btn btn-ghost btn-sm" style={{ color: 'var(--danger)' }} onClick={async () => { await api(`/api/admin/invites/${iv.id}`, { method: 'DELETE' }); load(); }}>删</button>
                   </div>
@@ -377,6 +634,7 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
         </div>
       </div>
 
+      {/* Create User Modal */}
       {showCreate && (
         <Modal
           title="创建新用户"
@@ -395,13 +653,196 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
             <div className="field"><label>初始密码（至少 6 位）*</label><input className="input" type="password" required minLength={6} value={nu.password} onChange={(e) => setNu({ ...nu, password: e.target.value })} /></div>
             <div className="field">
               <label>用户角色</label>
-              <select className="select" value={nu.role} onChange={(e) => setNu({ ...nu, role: e.target.value })}>
+              <select className="select" value={nu.role} onChange={(e) => setNu({ ...nu, role: e.target.value as UserRole })}>
                 <option value="USER">普通用户</option>
                 <option value="READ_ONLY">只读用户</option>
                 {isSuper && <option value="ADMIN">管理员（仅超级管理员可授予）</option>}
               </select>
             </div>
+            {(nu.role === 'USER' || nu.role === 'READ_ONLY') && (
+              <div className="field">
+                <label>所属用户配额组</label>
+                <select className="select" value={nu.userGroupId} onChange={(e) => setNu({ ...nu, userGroupId: e.target.value })}>
+                  <option value="">跟随默认用户组</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}（{g.maxNetworks <= 0 ? '个人网络无限制' : `上限 ${g.maxNetworks} 个`}）
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {isSuper && nu.role === 'ADMIN' && (
+              <div className="field">
+                <label>管理员可管辖的虚拟网络范围</label>
+                <div style={{ display: 'flex', gap: 14, marginBottom: 8 }}>
+                  <label className="checkbox-row">
+                    <input type="radio" name="nu_scope" checked={nu.adminNetworkScope === 'ALL'} onChange={() => setNu({ ...nu, adminNetworkScope: 'ALL' })} />
+                    <span>全部虚拟网络</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input type="radio" name="nu_scope" checked={nu.adminNetworkScope === 'SELECTED'} onChange={() => setNu({ ...nu, adminNetworkScope: 'SELECTED' })} />
+                    <span>仅指定虚拟网络</span>
+                  </label>
+                </div>
+                {nu.adminNetworkScope === 'SELECTED' && (
+                  <div style={{ maxHeight: 180, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 6, padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {allNetworks.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>当前暂无虚拟网络，可创建后再为其配置范围</div>
+                    ) : allNetworks.map((n) => (
+                      <label key={n.nwid} className="checkbox-row" style={{ fontSize: 12.5 }}>
+                        <input
+                          type="checkbox"
+                          checked={nu.managedNetworkIds.includes(n.nwid)}
+                          onChange={() =>
+                            setNu((prev) => ({
+                              ...prev,
+                              managedNetworkIds: prev.managedNetworkIds.includes(n.nwid)
+                                ? prev.managedNetworkIds.filter((x) => x !== n.nwid)
+                                : [...prev.managedNetworkIds, n.nwid],
+                            }))
+                          }
+                        />
+                        <span><strong>{n.name || '未命名'}</strong> <code className="mono" style={{ fontSize: 11 }}>{n.nwid}</code></span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </form>
+        </Modal>
+      )}
+
+      {/* Edit User Group Modal */}
+      {editGrp && (
+        <Modal
+          title={`编辑用户配额组 — ${editGrp.name}`}
+          onClose={() => setEditGrp(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setEditGrp(null)}>取消</button>
+              <button className="btn btn-primary" onClick={saveEditGroup}>保存修改</button>
+            </>
+          }
+        >
+          <form onSubmit={saveEditGroup}>
+            <div className="field">
+              <label>用户组名称 *</label>
+              <input className="input" required value={editGrp.name} onChange={(e) => setEditGrp({ ...editGrp, name: e.target.value })} />
+            </div>
+            <div className="field">
+              <label>说明</label>
+              <input className="input" value={editGrp.description} onChange={(e) => setEditGrp({ ...editGrp, description: e.target.value })} placeholder="可选备注说明" />
+            </div>
+            <div className="field">
+              <label>个人网络数量上限</label>
+              <input
+                className="input mono"
+                type="number"
+                min={0}
+                value={editGrp.maxNetworks}
+                onChange={(e) => setEditGrp({ ...editGrp, maxNetworks: Math.max(0, Number(e.target.value)) })}
+              />
+              <div className="field-hint">设置为 <code className="mono">0</code> 表示无限制；正整数表示允许每个组内成员最多创建的个人虚拟网络数。</div>
+            </div>
+            <label className="checkbox-row">
+              <input type="checkbox" checked={editGrp.isDefault} onChange={(e) => setEditGrp({ ...editGrp, isDefault: e.target.checked })} />
+              <span>设为新注册用户的默认用户组</span>
+            </label>
+          </form>
+        </Modal>
+      )}
+
+      {/* Admin Network Scope Modal (SuperAdmin Only) */}
+      {scopeUser && (
+        <Modal
+          title={`配置管理员管辖网络范围 — ${scopeUser.name}`}
+          onClose={() => setScopeUser(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setScopeUser(null)}>取消</button>
+              <button className="btn btn-primary" onClick={saveNetworkScope}>保存管辖范围</button>
+            </>
+          }
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+              账号：<strong className="mono">@{scopeUser.username}</strong>（{scopeUser.email}）
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label className="checkbox-row" style={{ padding: '10px 12px', border: `1px solid ${scopeMode === 'ALL' ? 'var(--accent)' : 'var(--border)'}`, borderRadius: 8, cursor: 'pointer' }}>
+                <input type="radio" name="admin_scope" checked={scopeMode === 'ALL'} onChange={() => setScopeMode('ALL')} />
+                <div>
+                  <div style={{ fontWeight: 600 }}>全部虚拟网络</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>可查看并管理平台内的全部个人网络、组织网络、全库备份与邮件模板。</div>
+                </div>
+              </label>
+
+              <label className="checkbox-row" style={{ padding: '10px 12px', border: `1px solid ${scopeMode === 'SELECTED' ? 'var(--accent)' : 'var(--border)'}`, borderRadius: 8, cursor: 'pointer' }}>
+                <input type="radio" name="admin_scope" checked={scopeMode === 'SELECTED'} onChange={() => setScopeMode('SELECTED')} />
+                <div>
+                  <div style={{ fontWeight: 600 }}>仅指定的虚拟网络</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>仅可管辖下方勾选的虚拟网络（其本人创建的个人网络或已加入的组织网络仍可访问）；日志与概览也将自动按范围隔离。</div>
+                </div>
+              </label>
+            </div>
+
+            {scopeMode === 'SELECTED' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <input
+                    className="input input-sm"
+                    placeholder="搜索网络名称、NWID 或组织名..."
+                    value={scopeQuery}
+                    onChange={(e) => setScopeQuery(e.target.value)}
+                  />
+                  <button className="btn btn-sm" type="button" onClick={() => setScopeSelected(allNetworks.map((n) => n.nwid))}>全选</button>
+                  <button className="btn btn-sm" type="button" onClick={() => setScopeSelected([])}>清空</button>
+                </div>
+
+                <div style={{ maxHeight: 260, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8, padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {filteredScopeNetworks.length === 0 ? (
+                    <div style={{ textAlign: 'center', padding: 16, fontSize: 12.5, color: 'var(--text-muted)' }}>
+                      {allNetworks.length === 0 ? '平台尚未创建任何虚拟网络' : '未匹配到符合条件的虚拟网络'}
+                    </div>
+                  ) : filteredScopeNetworks.map((n) => (
+                    <label
+                      key={n.nwid}
+                      className="checkbox-row"
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: scopeSelected.includes(n.nwid) ? 'var(--bg-subtle)' : 'transparent',
+                        justifyContent: 'space-between',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <input
+                          type="checkbox"
+                          checked={scopeSelected.includes(n.nwid)}
+                          onChange={() => toggleScopeNet(n.nwid)}
+                        />
+                        <span>
+                          <strong>{n.name || '未命名网络'}</strong>{' '}
+                          <code className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{n.nwid}</code>
+                        </span>
+                      </span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        {n.orgName ? `组织：${n.orgName}` : n.authorName ? `个人：${n.authorName}` : '未归属'}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+
+                <div className="field-hint">
+                  已勾选 <strong>{scopeSelected.length}</strong> / {allNetworks.length} 个虚拟网络。
+                  {scopeSelected.length === 0 && '（未勾选任何网络时，该管理员无法管辖其他用户的虚拟网络）'}
+                </div>
+              </div>
+            )}
+          </div>
         </Modal>
       )}
 
@@ -442,7 +883,7 @@ function AdminUsersTab({ currentUser, isSuper, onUserRefresh }: { currentUser: U
 }
 
 // ===== Tab 2: Controller Configuration & Unlinked Network Adoption =====
-function AdminControllerTab({ isSuper }: { isSuper: boolean }) {
+function AdminControllerTab({ isSuper, hasGlobalScope }: { isSuper: boolean; hasGlobalScope: boolean }) {
   const { push } = useToast();
   const [url, setUrl] = useState('http://127.0.0.1:9993');
   const [secret, setSecret] = useState('');
@@ -461,11 +902,13 @@ function AdminControllerTab({ isSuper }: { isSuper: boolean }) {
     } catch (e) {
       push((e as Error).message, 'err');
     }
-    try {
-      const uRes = await api<{ networks: typeof unlinked }>('/api/admin/controller/unlinked');
-      setUnlinked(uRes.networks || []);
-    } catch { /* controller may be unreachable */ }
-  }, [push]);
+    if (hasGlobalScope) {
+      try {
+        const uRes = await api<{ networks: typeof unlinked }>('/api/admin/controller/unlinked');
+        setUnlinked(uRes.networks || []);
+      } catch { /* controller may be unreachable */ }
+    }
+  }, [hasGlobalScope, push]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -545,7 +988,9 @@ function AdminControllerTab({ isSuper }: { isSuper: boolean }) {
       <div className="card">
         <div className="card-header"><h2 className="card-title">未归属网络接管 ({unlinked.length})</h2></div>
         <div className="table-wrap">
-          {unlinked.length === 0 ? (
+          {!hasGlobalScope ? (
+            <div className="empty-state">您当前为指定网络范围的受限管理员，仅超级管理员或全局管理员可接管控制器中未归属的网络。</div>
+          ) : unlinked.length === 0 ? (
             <div className="empty-state">控制器中的所有网络均已纳入 ZTONET 管理。</div>
           ) : (
             <table className="table">
@@ -824,8 +1269,48 @@ function AdminLogsTab({ isSuper }: { isSuper: boolean }) {
   );
 }
 
-// ===== Tab 5: Global Settings, SMTP Mail & OIDC SSO =====
-function AdminSystemTab({ isSuper, onSettingsSaved }: { isSuper: boolean; onSettingsSaved: () => void }) {
+// ===== Tab 5: Global Settings, SMTP Mail, Mail Templates & OIDC SSO =====
+function buildClientMailPreview(tpl: MailTemplateItem, siteName: string): { subject: string; html: string } {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const vars: Record<string, string> = { siteName: siteName || 'ZTONET' };
+  for (const v of tpl.variables || []) {
+    vars[v.name] = v.name === 'siteName' ? (siteName || 'ZTONET') : v.sample;
+  }
+  const interp = (src: string, htmlEsc: boolean) => {
+    let out = src || '';
+    for (const [k, v] of Object.entries(vars)) {
+      out = out.split(`{{${k}}}`).join(htmlEsc ? esc(v) : v);
+    }
+    return out;
+  };
+  const subject = interp(tpl.subject, false);
+  const title = interp(tpl.title, false);
+  const actionText = interp(tpl.actionText, false);
+  const bodyHtml = interp(tpl.bodyHtml, true);
+  const actionUrl = vars.actionUrl || 'https://zt.example.com';
+
+  const lower = bodyHtml.trim().toLowerCase();
+  if (lower.startsWith('<!doctype') || lower.includes('<html')) {
+    return { subject, html: bodyHtml };
+  }
+  const btn = tpl.hasActionButton && actionText.trim()
+    ? `<p style="margin:24px 0;"><a href="${esc(actionUrl)}" style="display:inline-block;padding:10px 22px;background:#D97706;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">${esc(actionText)}</a></p>`
+    : '';
+  const escSite = esc(siteName || 'ZTONET');
+  const html = `<!doctype html><html lang="zh-CN"><body style="margin:0;padding:18px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;color:#1e293b;">
+<div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:24px;">
+  <div style="font-size:14px;font-weight:700;color:#d97706;letter-spacing:0.5px;margin-bottom:10px;">${escSite}</div>
+  <h2 style="margin:0 0 14px;font-size:19px;color:#0f172a;">${esc(title)}</h2>
+  <div style="font-size:14px;line-height:1.7;color:#334155;">${bodyHtml}</div>
+  ${btn}
+  <hr style="border:none;border-top:1px solid #e2e8f0;margin:20px 0 10px;" />
+  <div style="font-size:12px;color:#94a3b8;">此邮件由 ${escSite} 自动发送，请勿直接回复。</div>
+</div></body></html>`;
+  return { subject, html };
+}
+
+function AdminSystemTab({ isSuper, hasGlobalScope, onSettingsSaved }: { isSuper: boolean; hasGlobalScope: boolean; onSettingsSaved: () => void }) {
   const { push } = useToast();
   const [cfg, setCfg] = useState<Record<string, any>>({});
   const [smtpPass, setSmtpPass] = useState('');
@@ -833,12 +1318,108 @@ function AdminSystemTab({ isSuper, onSettingsSaved }: { isSuper: boolean; onSett
   const [oidc, setOidc] = useState<Record<string, any>>({});
   const [oidcSecret, setOidcSecret] = useState('');
 
+  // Customizable Mail Templates state
+  const [templates, setTemplates] = useState<MailTemplateItem[]>([]);
+  const [tplSiteName, setTplSiteName] = useState('ZTONET');
+  const [activeTplKey, setActiveTplKey] = useState('invite_register');
+  const [showTplPreview, setShowTplPreview] = useState(true);
+
+  const loadTemplates = useCallback(async () => {
+    try {
+      const r = await api<{ siteName: string; templates: MailTemplateItem[] }>('/api/admin/mail/templates');
+      setTplSiteName(r.siteName || 'ZTONET');
+      setTemplates(r.templates || []);
+      if (r.templates?.length && !r.templates.some((t) => t.key === activeTplKey)) {
+        setActiveTplKey(r.templates[0].key);
+      }
+    } catch { /* ignore */ }
+  }, [activeTplKey]);
+
   useEffect(() => {
     api<Record<string, any>>('/api/admin/settings').then(setCfg).catch(() => {});
+    loadTemplates();
     if (isSuper) {
       api<Record<string, any>>('/api/admin/oidc').then(setOidc).catch(() => {});
     }
-  }, [isSuper]);
+  }, [isSuper, loadTemplates]);
+
+  const activeTpl = useMemo(
+    () => templates.find((t) => t.key === activeTplKey) || templates[0] || null,
+    [templates, activeTplKey],
+  );
+
+  const anyTplCustomized = useMemo(() => templates.some((t) => t.isCustomized), [templates]);
+
+  const updateActiveTplField = (field: 'subject' | 'title' | 'bodyHtml' | 'actionText', value: string) => {
+    if (!activeTpl) return;
+    setTemplates((prev) => prev.map((t) => (t.key === activeTpl.key ? { ...t, [field]: value } : t)));
+  };
+
+  const insertTplVar = (varName: string) => {
+    if (!activeTpl || !hasGlobalScope) return;
+    const token = `{{${varName}}}`;
+    updateActiveTplField('bodyHtml', (activeTpl.bodyHtml || '') + token);
+    push(`已向正文插入变量 ${token}`, 'info');
+  };
+
+  const saveMailTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTpl) return;
+    try {
+      const res = await api<{ isCustomized: boolean; updatedAt?: string }>(`/api/admin/mail/templates/${encodeURIComponent(activeTpl.key)}`, {
+        method: 'PUT',
+        body: {
+          subject: activeTpl.subject,
+          title: activeTpl.title,
+          bodyHtml: activeTpl.bodyHtml,
+          actionText: activeTpl.actionText,
+        },
+      });
+      setTemplates((prev) =>
+        prev.map((t) => (t.key === activeTpl.key ? { ...t, isCustomized: res.isCustomized, updatedAt: res.updatedAt || '' } : t)),
+      );
+      push(`邮件模板「${activeTpl.name}」已保存`, 'ok');
+    } catch (err) {
+      push((err as Error).message, 'err');
+    }
+  };
+
+  const resetMailTemplate = async () => {
+    if (!activeTpl) return;
+    if (!window.confirm(`确定将「${activeTpl.name}」恢复为系统默认模板？`)) return;
+    try {
+      const res = await api<{ subject: string; title: string; bodyHtml: string; actionText: string }>(
+        `/api/admin/mail/templates/${encodeURIComponent(activeTpl.key)}/reset`,
+        { method: 'POST' },
+      );
+      setTemplates((prev) =>
+        prev.map((t) =>
+          t.key === activeTpl.key
+            ? { ...t, subject: res.subject, title: res.title, bodyHtml: res.bodyHtml, actionText: res.actionText, isCustomized: false, updatedAt: '' }
+            : t,
+        ),
+      );
+      push(`已恢复「${activeTpl.name}」为默认模板`, 'ok');
+    } catch (err) {
+      push((err as Error).message, 'err');
+    }
+  };
+
+  const resetAllMailTemplates = async () => {
+    if (!window.confirm('确定将所有邮件模板全部恢复为系统默认模板？')) return;
+    try {
+      await api('/api/admin/mail/templates/reset-all', { method: 'POST' });
+      push('所有邮件模板已恢复默认', 'ok');
+      loadTemplates();
+    } catch (err) {
+      push((err as Error).message, 'err');
+    }
+  };
+
+  const tplPreview = useMemo(() => {
+    if (!activeTpl) return null;
+    return buildClientMailPreview(activeTpl, cfg.siteName || tplSiteName);
+  }, [activeTpl, cfg.siteName, tplSiteName]);
 
   const saveGlobal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -846,6 +1427,7 @@ function AdminSystemTab({ isSuper, onSettingsSaved }: { isSuper: boolean; onSett
       const res = await api<{ siteName?: string }>('/api/admin/settings', { method: 'PUT', body: cfg });
       if (res.siteName) {
         setCfg((prev) => ({ ...prev, siteName: res.siteName }));
+        setTplSiteName(res.siteName);
       }
       onSettingsSaved();
       push('系统全局设置已保存并立即生效', 'ok');
@@ -933,28 +1515,190 @@ function AdminSystemTab({ isSuper, onSettingsSaved }: { isSuper: boolean; onSett
         <div className="card-body">
           <form onSubmit={saveMail}>
             <div className="form-grid">
-              <div className="field"><label>SMTP 主机</label><input className="input mono" placeholder="smtp.example.com" value={cfg.smtpHost || ''} onChange={(e) => setCfg({ ...cfg, smtpHost: e.target.value })} /></div>
-              <div className="field"><label>端口</label><input className="input mono" value={cfg.smtpPort || '587'} onChange={(e) => setCfg({ ...cfg, smtpPort: e.target.value })} /></div>
+              <div className="field"><label>SMTP 主机</label><input className="input mono" disabled={!hasGlobalScope} placeholder="smtp.example.com" value={cfg.smtpHost || ''} onChange={(e) => setCfg({ ...cfg, smtpHost: e.target.value })} /></div>
+              <div className="field"><label>端口</label><input className="input mono" disabled={!hasGlobalScope} value={cfg.smtpPort || '587'} onChange={(e) => setCfg({ ...cfg, smtpPort: e.target.value })} /></div>
               <div className="field">
                 <label>加密方式</label>
-                <select className="select" value={cfg.smtpEncryption || 'STARTTLS'} onChange={(e) => setCfg({ ...cfg, smtpEncryption: e.target.value })}>
+                <select className="select" disabled={!hasGlobalScope} value={cfg.smtpEncryption || 'STARTTLS'} onChange={(e) => setCfg({ ...cfg, smtpEncryption: e.target.value })}>
                   <option value="STARTTLS">STARTTLS (587)</option>
                   <option value="SSL">SSL/TLS (465)</option>
                   <option value="NONE">无加密 (25)</option>
                 </select>
               </div>
-              <div className="field"><label>发件人邮箱</label><input className="input" value={cfg.smtpFromEmail || ''} onChange={(e) => setCfg({ ...cfg, smtpFromEmail: e.target.value })} /></div>
-              <div className="field"><label>SMTP 用户名</label><input className="input" value={cfg.smtpUsername || ''} onChange={(e) => setCfg({ ...cfg, smtpUsername: e.target.value })} /></div>
-              <div className="field"><label>SMTP 密码（{cfg.hasSmtpPassword ? '已保存，留空不变' : '未设置'}）</label><input className="input" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} /></div>
+              <div className="field"><label>发件人邮箱</label><input className="input" disabled={!hasGlobalScope} value={cfg.smtpFromEmail || ''} onChange={(e) => setCfg({ ...cfg, smtpFromEmail: e.target.value })} /></div>
+              <div className="field"><label>SMTP 用户名</label><input className="input" disabled={!hasGlobalScope} value={cfg.smtpUsername || ''} onChange={(e) => setCfg({ ...cfg, smtpUsername: e.target.value })} /></div>
+              <div className="field"><label>SMTP 密码（{cfg.hasSmtpPassword ? '已保存，留空不变' : '未设置'}）</label><input className="input" type="password" disabled={!hasGlobalScope} value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} /></div>
             </div>
             <div className="toolbar" style={{ marginBottom: 0 }}>
-              <button className="btn btn-primary btn-sm" type="submit">保存邮件配置</button>
+              {hasGlobalScope ? (
+                <button className="btn btn-primary btn-sm" type="submit">保存邮件配置</button>
+              ) : (
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>仅超级管理员或全局管理员可修改 SMTP 配置</span>
+              )}
               <div className="toolbar-group">
                 <input className="input input-sm" style={{ width: 220 }} placeholder="测试收件人邮箱" value={testTo} onChange={(e) => setTestTo(e.target.value)} />
                 <button className="btn btn-sm" type="button" onClick={sendTest}>发送测试邮件</button>
               </div>
             </div>
           </form>
+        </div>
+      </div>
+
+      {/* Customizable Mail Templates */}
+      <div className="card">
+        <div className="card-header">
+          <h2 className="card-title"><Mail size={15} /> 邮件模板自定义</h2>
+          <div className="toolbar-group">
+            <button className="btn btn-sm" type="button" onClick={() => setShowTplPreview((v) => !v)}>
+              <Eye size={13} /> {showTplPreview ? '隐藏预览' : '显示预览'}
+            </button>
+            {hasGlobalScope && anyTplCustomized && (
+              <button className="btn btn-ghost btn-sm" type="button" onClick={resetAllMailTemplates}>
+                <RotateCcw size={13} /> 恢复全部默认
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="card-body">
+          {/* Template Selector Tabs */}
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14 }}>
+            {templates.map((t) => (
+              <button
+                key={t.key}
+                type="button"
+                className={`btn btn-sm ${activeTpl?.key === t.key ? 'btn-primary' : ''}`}
+                onClick={() => setActiveTplKey(t.key)}
+              >
+                {t.name}
+                {t.isCustomized && (
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      padding: '1px 5px',
+                      borderRadius: 99,
+                      background: activeTpl?.key === t.key ? 'rgba(255,255,255,0.22)' : 'var(--accent-soft)',
+                      color: activeTpl?.key === t.key ? '#fff' : 'var(--accent)',
+                    }}
+                  >
+                    已自定义
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+
+          {activeTpl && (
+            <div style={{ display: 'grid', gridTemplateColumns: showTplPreview ? 'repeat(auto-fit, minmax(360px, 1fr))' : '1fr', gap: 18 }}>
+              <form onSubmit={saveMailTemplate} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', padding: '8px 10px', background: 'var(--bg-subtle)', borderRadius: 6 }}>
+                  <strong>触发场景：</strong>{activeTpl.description}
+                </div>
+
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>邮件主题 (Subject) *</label>
+                  <input
+                    className="input"
+                    required
+                    disabled={!hasGlobalScope}
+                    value={activeTpl.subject}
+                    onChange={(e) => updateActiveTplField('subject', e.target.value)}
+                  />
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: activeTpl.hasActionButton ? '1fr 1fr' : '1fr', gap: 10 }}>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>邮件内页主标题 (Title)</label>
+                    <input
+                      className="input"
+                      disabled={!hasGlobalScope}
+                      value={activeTpl.title}
+                      onChange={(e) => updateActiveTplField('title', e.target.value)}
+                    />
+                  </div>
+                  {activeTpl.hasActionButton && (
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>操作按钮文字（留空隐藏按钮）</label>
+                      <input
+                        className="input"
+                        disabled={!hasGlobalScope}
+                        value={activeTpl.actionText}
+                        onChange={(e) => updateActiveTplField('actionText', e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>可用变量（点击插入正文模板）</label>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {activeTpl.variables.map((v) => (
+                      <button
+                        key={v.name}
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: '2px 8px', fontSize: 11.5 }}
+                        disabled={!hasGlobalScope}
+                        title={`${v.label}（示例：${v.sample}）`}
+                        onClick={() => insertTplVar(v.name)}
+                      >
+                        <code className="mono">{`{{${v.name}}}`}</code>
+                        <span style={{ color: 'var(--text-muted)' }}>· {v.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>正文 HTML 模板 *</label>
+                  <textarea
+                    className="input mono"
+                    rows={7}
+                    required
+                    disabled={!hasGlobalScope}
+                    style={{ fontSize: 12.5, lineHeight: 1.55 }}
+                    value={activeTpl.bodyHtml}
+                    onChange={(e) => updateActiveTplField('bodyHtml', e.target.value)}
+                  />
+                  <div className="field-hint">
+                    支持常见 HTML 标签片段（自动套用平台卡片外框），也可直接粘贴完整 <code>&lt;!doctype html&gt;</code> 自定义邮件页面；动态变量值在渲染时会自动安全转义。
+                  </div>
+                </div>
+
+                <div className="toolbar-group" style={{ marginTop: 4 }}>
+                  {hasGlobalScope ? (
+                    <>
+                      <button className="btn btn-primary btn-sm" type="submit">保存当前模板</button>
+                      <button className="btn btn-sm" type="button" onClick={resetMailTemplate}>
+                        <RotateCcw size={13} /> 恢复默认模板
+                      </button>
+                    </>
+                  ) : (
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>仅超级管理员或全局管理员可修改邮件模板</span>
+                  )}
+                </div>
+              </form>
+
+              {showTplPreview && tplPreview && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', padding: '8px 10px', background: 'var(--bg-subtle)', borderRadius: 6 }}>
+                    <strong>预览主题：</strong>{tplPreview.subject}
+                  </div>
+                  <iframe
+                    title="邮件模板实时预览"
+                    sandbox=""
+                    srcDoc={tplPreview.html}
+                    style={{
+                      width: '100%',
+                      minHeight: 340,
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      background: '#f8fafc',
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -998,7 +1742,7 @@ function AdminSystemTab({ isSuper, onSettingsSaved }: { isSuper: boolean; onSett
 }
 
 // ===== Tab 6: Backup & Restore + ZTNET PostgreSQL Migration =====
-function AdminBackupTab({ isSuper }: { isSuper: boolean }) {
+function AdminBackupTab({ isSuper, hasGlobalScope }: { isSuper: boolean; hasGlobalScope: boolean }) {
   const { push } = useToast();
   const [backups, setBackups] = useState<{ filename: string; size: number; createdAt: string }[]>([]);
   const [incCtrl, setIncCtrl] = useState(true);
@@ -1007,11 +1751,12 @@ function AdminBackupTab({ isSuper }: { isSuper: boolean }) {
   const [migrating, setMigrating] = useState(false);
 
   const load = useCallback(async () => {
+    if (!hasGlobalScope) return;
     try {
       const r = await api<{ backups: typeof backups }>('/api/admin/backups');
       setBackups(r.backups || []);
     } catch { /* ignore */ }
-  }, []);
+  }, [hasGlobalScope]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -1076,6 +1821,19 @@ function AdminBackupTab({ isSuper }: { isSuper: boolean }) {
       setMigrating(false);
     }
   };
+
+  if (!hasGlobalScope) {
+    return (
+      <div className="card">
+        <div className="card-header"><h2 className="card-title"><HardDrive size={15} /> 全库备份与恢复</h2></div>
+        <div className="card-body">
+          <div className="alert alert-warn" style={{ marginBottom: 0 }}>
+            您当前为指定网络范围的受限管理员，全库备份与恢复包含平台全部网络与用户数据，仅限超级管理员或全局管辖范围的管理员操作。
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>

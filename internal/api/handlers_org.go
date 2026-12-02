@@ -19,7 +19,7 @@ func (s *Server) handleListOrgs(w http.ResponseWriter, r *http.Request) {
 	u := s.currentUser(r)
 	var rows *sql.Rows
 	var err error
-	if u.IsAdminOrAbove() {
+	if u.HasGlobalNetworkScope() {
 		rows, err = s.store.DB.Query(`
 			SELECT o.id, o.name, o.description, o.owner_id, COALESCE(u.name,''), o.is_active,
 			       o.max_networks, o.max_members_per_network, o.created_at,
@@ -116,7 +116,7 @@ func (s *Server) handleCreateOrg(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) checkOrgRole(u *auth.User, orgID string) (string, bool) {
-	if u.IsAdminOrAbove() {
+	if u.HasGlobalNetworkScope() {
 		return auth.OrgRoleOwner, true
 	}
 	var role string
@@ -243,7 +243,7 @@ func (s *Server) handleUpdateOrg(w http.ResponseWriter, r *http.Request) {
 	if req.Description != nil {
 		_, _ = s.store.DB.Exec(`UPDATE organizations SET description = ?, updated_at = ? WHERE id = ?`, strings.TrimSpace(*req.Description), now, orgID)
 	}
-	if u.IsAdminOrAbove() {
+	if u.HasGlobalNetworkScope() {
 		if req.MaxNetworks != nil {
 			var v any
 			if *req.MaxNetworks > 0 {
@@ -420,11 +420,14 @@ func (s *Server) handleCreateOrgInvite(w http.ResponseWriter, r *http.Request) {
 		if mcfg.Host != "" {
 			var orgName string
 			_ = s.store.DB.QueryRow(`SELECT name FROM organizations WHERE id = ?`, orgID).Scan(&orgName)
-			html := mail.RenderTemplate(siteName, "组织协作邀请",
-				fmt.Sprintf("<p>%s 邀请您加入组织 <strong>%s</strong>，请点击下方按钮完成注册或加入。</p>", u.Name, orgName),
-				"接受邀请", inviteURL)
+			subj, html := s.renderMailTemplate(mail.TplInviteOrg, siteName, map[string]string{
+				"siteName":    siteName,
+				"inviterName": u.Name,
+				"orgName":     orgName,
+				"expiresDays": fmt.Sprintf("%d", req.ExpiresDays),
+			}, inviteURL)
 			go func() {
-				_ = mail.SendHTML(mcfg, strings.TrimSpace(req.Email), fmt.Sprintf("[%s] 邀请您加入组织 %s", siteName, orgName), html)
+				_ = mail.SendHTML(mcfg, strings.TrimSpace(req.Email), subj, html)
 			}()
 		}
 	}

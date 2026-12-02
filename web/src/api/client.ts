@@ -12,6 +12,7 @@ export interface User {
   name: string;
   email: string;
   role: UserRole;
+  adminNetworkScope?: 'ALL' | 'SELECTED';
   isActive: boolean;
   twoFactorEnabled: boolean;
   uiLayout: UILayout;
@@ -20,6 +21,38 @@ export interface User {
   createdAt: string;
   userGroupId?: number | null;
   expiresAt?: string | null;
+}
+
+export interface NetworkBrief {
+  nwid: string;
+  name: string;
+  authorName: string;
+  orgName: string;
+  organizationId: string;
+}
+
+export interface MailTemplateVar {
+  name: string;
+  label: string;
+  sample: string;
+}
+
+export interface MailTemplateItem {
+  key: string;
+  name: string;
+  description: string;
+  hasActionButton: boolean;
+  variables: MailTemplateVar[];
+  subject: string;
+  title: string;
+  bodyHtml: string;
+  actionText: string;
+  defaultSubject: string;
+  defaultTitle: string;
+  defaultBodyHtml: string;
+  defaultActionText: string;
+  isCustomized: boolean;
+  updatedAt?: string;
 }
 
 export interface BootstrapInfo {

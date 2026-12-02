@@ -130,9 +130,11 @@ func SendHTML(cfg Config, to, subject, htmlBody string) error {
 
 // RenderTemplate builds a clean, readable Chinese HTML email wrapper.
 func RenderTemplate(siteName, title, bodyHTML, actionText, actionURL string) string {
+	escSite := htmlEscape(siteName)
+	escTitle := htmlEscape(title)
 	btn := ""
-	if actionText != "" && actionURL != "" {
-		btn = fmt.Sprintf(`<p style="margin:24px 0;"><a href="%s" style="display:inline-block;padding:10px 22px;background:#D97706;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">%s</a></p>`, actionURL, actionText)
+	if strings.TrimSpace(actionText) != "" && strings.TrimSpace(actionURL) != "" {
+		btn = fmt.Sprintf(`<p style="margin:24px 0;"><a href="%s" style="display:inline-block;padding:10px 22px;background:#D97706;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">%s</a></p>`, htmlEscape(actionURL), htmlEscape(actionText))
 	}
 	return fmt.Sprintf(`<!doctype html><html lang="zh-CN"><body style="margin:0;padding:24px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;color:#1e293b;">
 <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:28px;">
@@ -142,5 +144,5 @@ func RenderTemplate(siteName, title, bodyHTML, actionText, actionURL string) str
   %s
   <hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0 12px;" />
   <div style="font-size:12px;color:#94a3b8;">此邮件由 %s 自动发送，请勿直接回复。</div>
-</div></body></html>`, siteName, title, bodyHTML, btn, siteName)
+</div></body></html>`, escSite, escTitle, bodyHTML, btn, escSite)
 }

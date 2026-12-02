@@ -170,11 +170,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/users", s.requireAdmin(s.handleAdminCreateUser))
 	s.mux.HandleFunc("PUT /api/admin/users/{id}", s.requireAdmin(s.handleAdminUpdateUser))
 	s.mux.HandleFunc("PUT /api/admin/users/{id}/role", s.requireAdmin(s.handleAdminChangeRole))
+	s.mux.HandleFunc("PUT /api/admin/users/{id}/network-scope", s.requireSuperAdmin(s.handleAdminUpdateNetworkScope))
 	s.mux.HandleFunc("DELETE /api/admin/users/{id}", s.requireAdmin(s.handleAdminDeleteUser))
 	s.mux.HandleFunc("POST /api/admin/transfer-superadmin", s.requireSuperAdmin(s.handleTransferSuperAdmin))
+	s.mux.HandleFunc("GET /api/admin/networks-summary", s.requireSuperAdmin(s.handleAdminNetworksSummary))
 
 	s.mux.HandleFunc("GET /api/admin/groups", s.requireAdmin(s.handleAdminListGroups))
 	s.mux.HandleFunc("POST /api/admin/groups", s.requireAdmin(s.handleAdminCreateGroup))
+	s.mux.HandleFunc("PUT /api/admin/groups/{id}", s.requireAdmin(s.handleAdminUpdateGroup))
 	s.mux.HandleFunc("DELETE /api/admin/groups/{id}", s.requireAdmin(s.handleAdminDeleteGroup))
 
 	s.mux.HandleFunc("GET /api/admin/invites", s.requireAdmin(s.handleAdminListInvites))
@@ -191,6 +194,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/admin/settings", s.requireSuperAdmin(s.handleAdminUpdateSettings))
 	s.mux.HandleFunc("PUT /api/admin/mail", s.requireAdmin(s.handleAdminUpdateMail))
 	s.mux.HandleFunc("POST /api/admin/mail/test", s.requireAdmin(s.handleAdminTestMail))
+	s.mux.HandleFunc("GET /api/admin/mail/templates", s.requireAdmin(s.handleAdminListMailTemplates))
+	s.mux.HandleFunc("PUT /api/admin/mail/templates/{key}", s.requireAdmin(s.handleAdminUpdateMailTemplate))
+	s.mux.HandleFunc("POST /api/admin/mail/templates/{key}/reset", s.requireAdmin(s.handleAdminResetMailTemplate))
+	s.mux.HandleFunc("POST /api/admin/mail/templates/reset-all", s.requireAdmin(s.handleAdminResetAllMailTemplates))
 	s.mux.HandleFunc("GET /api/admin/oidc", s.requireSuperAdmin(s.handleAdminGetOIDC))
 	s.mux.HandleFunc("PUT /api/admin/oidc", s.requireSuperAdmin(s.handleAdminUpdateOIDC))
 
@@ -558,6 +565,37 @@ func (s *Server) loadMailConfig() (mail.Config, string, bool) {
 	return cfg, siteName, notifyNew == 1
 }
 
+func (s *Server) loadMailTemplateContent(key string) (mail.TemplateContent, bool) {
+	def, ok := mail.DefaultTemplate(key)
+	if !ok {
+		return mail.TemplateContent{}, false
+	}
+	content := mail.TemplateContent{
+		Subject:    def.Subject,
+		Title:      def.Title,
+		BodyHTML:   def.BodyHTML,
+		ActionText: def.ActionText,
+	}
+	var subj, title, body, act string
+	if err := s.store.DB.QueryRow(`
+		SELECT subject, title, body_html, action_text FROM mail_templates WHERE template_key = ?
+	`, key).Scan(&subj, &title, &body, &act); err == nil {
+		content.Subject = subj
+		content.Title = title
+		content.BodyHTML = body
+		content.ActionText = act
+	}
+	return content, true
+}
+
+func (s *Server) renderMailTemplate(key, siteName string, vars map[string]string, actionURL string) (string, string) {
+	content, ok := s.loadMailTemplateContent(key)
+	if !ok {
+		return fmt.Sprintf("[%s] 系统通知", siteName), mail.RenderTemplate(siteName, "系统通知", "", "", actionURL)
+	}
+	return mail.RenderEmailTemplate(content, siteName, vars, actionURL)
+}
+
 func (s *Server) handleMonitorNotification(eventType, nwid, nodeID string, detail map[string]any) {
 	if eventType != "MEMBER_JOINED" {
 		return
@@ -578,14 +616,23 @@ func (s *Server) handleMonitorNotification(eventType, nwid, nodeID string, detai
 	if !email.Valid || email.String == "" {
 		return
 	}
-	body := fmt.Sprintf(`<p>网络 <strong>%s</strong> (<code>%s</code>) 有新设备尝试加入：</p>
-<ul>
-  <li>节点 ID：<code>%s</code></li>
-  <li>物理地址：%v</li>
-  <li>当前授权状态：%v</li>
-</ul>`, netName, nwid, nodeID, detail["physicalAddress"], detail["authorized"])
-	html := mail.RenderTemplate(siteName, "新设备加入网络通知", body, "前往管理后台", s.cfg.BaseURL)
-	if err := mail.SendHTML(mcfg, email.String, fmt.Sprintf("[%s] 新设备 %s 加入网络 %s", siteName, nodeID, netName), html); err != nil {
+	authLabel := "未授权"
+	if v, ok := detail["authorized"].(bool); ok && v {
+		authLabel = "已授权"
+	}
+	physAddr := fmt.Sprintf("%v", detail["physicalAddress"])
+	if physAddr == "<nil>" || physAddr == "" {
+		physAddr = "-"
+	}
+	subj, html := s.renderMailTemplate(mail.TplNewMemberJoined, siteName, map[string]string{
+		"siteName":        siteName,
+		"networkName":     netName,
+		"nwid":            nwid,
+		"nodeId":          nodeID,
+		"physicalAddress": physAddr,
+		"authorized":      authLabel,
+	}, s.cfg.BaseURL)
+	if err := mail.SendHTML(mcfg, email.String, subj, html); err != nil {
 		log.Printf("[mail] 发送新设备通知失败: %v", err)
 	}
 }

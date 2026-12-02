@@ -108,6 +108,11 @@ func (s *Store) migrate() error {
 		}
 	}
 
+	// Incremental column migrations for smooth upgrades from v1.0.0 / v1.0.1 databases.
+	if err := ensureColumn(tx, "users", "admin_network_scope", "TEXT NOT NULL DEFAULT 'ALL' CHECK (admin_network_scope IN ('ALL', 'SELECTED'))"); err != nil {
+		return err
+	}
+
 	// Seed default singleton rows idempotently.
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(`
@@ -146,8 +151,33 @@ func (s *Store) migrate() error {
 	return tx.Commit()
 }
 
+func ensureColumn(tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	exists := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil && strings.EqualFold(name, column) {
+			exists = true
+		}
+	}
+	rows.Close()
+	if exists {
+		return nil
+	}
+	if _, err := tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
+}
+
 var schemaStatements = []string{
-	// User groups & quotas
+	// User groups & quotas (max_networks = 0 means unlimited personal networks)
 	`CREATE TABLE IF NOT EXISTS user_groups (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		name TEXT NOT NULL UNIQUE,
@@ -166,6 +196,7 @@ var schemaStatements = []string{
 		email TEXT NOT NULL UNIQUE,
 		password_hash TEXT NOT NULL DEFAULT '',
 		role TEXT NOT NULL DEFAULT 'USER' CHECK (role IN ('SUPER_ADMIN', 'ADMIN', 'USER', 'READ_ONLY')),
+		admin_network_scope TEXT NOT NULL DEFAULT 'ALL' CHECK (admin_network_scope IN ('ALL', 'SELECTED')),
 		is_active INTEGER NOT NULL DEFAULT 1,
 		email_verified INTEGER NOT NULL DEFAULT 0,
 		user_group_id INTEGER REFERENCES user_groups(id) ON DELETE SET NULL,
@@ -464,6 +495,25 @@ var schemaStatements = []string{
 		binary_blob BLOB,
 		is_active INTEGER NOT NULL DEFAULT 0,
 		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);`,
+
+	// Admin-to-Network explicit management scope (used when users.admin_network_scope = 'SELECTED')
+	`CREATE TABLE IF NOT EXISTS admin_managed_networks (
+		user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		nwid TEXT NOT NULL REFERENCES networks(nwid) ON DELETE CASCADE,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (user_id, nwid)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_admin_managed_networks_nwid ON admin_managed_networks(nwid);`,
+
+	// Customizable email templates (rows absent => built-in default template is used)
+	`CREATE TABLE IF NOT EXISTS mail_templates (
+		template_key TEXT PRIMARY KEY,
+		subject TEXT NOT NULL,
+		title TEXT NOT NULL,
+		body_html TEXT NOT NULL,
+		action_text TEXT NOT NULL DEFAULT '',
 		updated_at TEXT NOT NULL
 	);`,
 }

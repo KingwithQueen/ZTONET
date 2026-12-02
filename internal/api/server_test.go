@@ -6,6 +6,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -17,17 +18,19 @@ import (
 	"github.com/KingwithQueen/ZTONET/internal/config"
 	"github.com/KingwithQueen/ZTONET/internal/crypto"
 	"github.com/KingwithQueen/ZTONET/internal/db"
+	"github.com/KingwithQueen/ZTONET/internal/mail"
 	"github.com/KingwithQueen/ZTONET/internal/monitor"
 	"github.com/KingwithQueen/ZTONET/internal/ztclient"
 )
 
 // mockZeroTier simulates a ZeroTierOne 1.16.2 controller + /status + /peer API.
 type mockZeroTier struct {
-	mu       sync.Mutex
-	clockMs  int64
-	networks map[string]map[string]any
-	members  map[string]map[string]map[string]any
-	peers    []ztclient.Peer
+	mu         sync.Mutex
+	clockMs    int64
+	nextNetSeq int
+	networks   map[string]map[string]any
+	members    map[string]map[string]map[string]any
+	peers      []ztclient.Peer
 }
 
 func newMockZeroTier(nowMs int64) (*mockZeroTier, *httptest.Server) {
@@ -72,7 +75,8 @@ func newMockZeroTier(nowMs int64) (*mockZeroTier, *httptest.Server) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		m.mu.Lock()
-		nwid := "aaaaaaaaaa000001"
+		m.nextNetSeq++
+		nwid := fmt.Sprintf("aaaaaaaaaa%06x", m.nextNetSeq)
 		body["id"] = nwid
 		body["nwid"] = nwid
 		if _, ok := body["private"]; !ok {
@@ -342,5 +346,148 @@ func TestEndToEndRBACAndMemberAccuracy(t *testing.T) {
 	resp, bootRes := doReq("GET", "/api/public/bootstrap", nil, nil, "")
 	if resp.StatusCode != 200 || bootRes["siteName"] != "JVN 虚拟网络平台" {
 		t.Fatalf("bootstrap did not reflect updated siteName: %v", bootRes)
+	}
+
+	// 6. User group with maxNetworks=1 enforces cap; updating to maxNetworks=0 grants unlimited personal networks
+	resp, grpRes := doReq("POST", "/api/admin/groups", map[string]any{
+		"name": "单网络组", "maxNetworks": 1,
+	}, superCookie, "")
+	if resp.StatusCode != 201 {
+		t.Fatalf("create group failed: %d %v", resp.StatusCode, grpRes)
+	}
+	grpID := int64(grpRes["id"].(float64))
+
+	resp, _ = doReq("PUT", "/api/admin/users/"+bobID, map[string]any{"userGroupId": grpID}, superCookie, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("assign bob to group failed: %d", resp.StatusCode)
+	}
+	resp, _ = doReq("POST", "/api/auth/login", map[string]any{"identifier": "bob", "password": "Password123!"}, nil, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("bob login failed: %d", resp.StatusCode)
+	}
+	bobCookie := resp.Cookies()[0]
+
+	// Bob creates 1st personal network -> allowed
+	resp, _ = doReq("POST", "/api/networks", map[string]any{"name": "Bob网1", "cidr": "10.201.1.0/24"}, bobCookie, "")
+	if resp.StatusCode != 201 {
+		t.Fatalf("bob 1st network failed: %d", resp.StatusCode)
+	}
+	// Bob creates 2nd personal network -> blocked by maxNetworks=1
+	resp, _ = doReq("POST", "/api/networks", map[string]any{"name": "Bob网2", "cidr": "10.201.2.0/24"}, bobCookie, "")
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected bob 2nd network to be blocked by quota 1, got %d", resp.StatusCode)
+	}
+	// Update group maxNetworks to 0 (unlimited!)
+	resp, _ = doReq("PUT", fmt.Sprintf("/api/admin/groups/%d", grpID), map[string]any{
+		"name": "无限网络组", "maxNetworks": 0,
+	}, superCookie, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("update group to 0 (unlimited) failed: %d", resp.StatusCode)
+	}
+	// Now Bob can create 2nd and 3rd networks freely!
+	for i := 2; i <= 3; i++ {
+		resp, nr := doReq("POST", "/api/networks", map[string]any{
+			"name": fmt.Sprintf("Bob网%d", i), "cidr": fmt.Sprintf("10.201.%d.0/24", i),
+		}, bobCookie, "")
+		if resp.StatusCode != 201 {
+			t.Fatalf("expected unlimited group (0) to allow network %d, got %d %v", i, resp.StatusCode, nr)
+		}
+	}
+
+	// 7. Per-Admin network scope: SELECTED restricts Admin to designated networks; ALL restores full visibility
+	resp, net2Res := doReq("POST", "/api/networks", map[string]any{
+		"name": "机密财务网", "cidr": "10.200.2.0/24",
+	}, superCookie, "")
+	if resp.StatusCode != 201 {
+		t.Fatalf("create 2nd superadmin network failed: %d %v", resp.StatusCode, net2Res)
+	}
+	nwid2 := net2Res["nwid"].(string)
+
+	// Re-promote Alice to ADMIN and restrict her scope strictly to [nwid]
+	resp, _ = doReq("PUT", "/api/admin/users/"+aliceID+"/role", map[string]any{"role": "ADMIN"}, superCookie, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("promote alice -> ADMIN failed: %d", resp.StatusCode)
+	}
+	resp, scopeRes := doReq("PUT", "/api/admin/users/"+aliceID+"/network-scope", map[string]any{
+		"scope": "SELECTED", "networkIds": []string{nwid},
+	}, superCookie, "")
+	if resp.StatusCode != 200 || scopeRes["scope"] != "SELECTED" {
+		t.Fatalf("set alice network scope failed (%d): %v", resp.StatusCode, scopeRes)
+	}
+
+	// Alice lists networks -> must ONLY see nwid (not nwid2 or Bob's personal networks)
+	resp, aList := doReq("GET", "/api/networks", nil, aliceCookie, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("alice list networks failed: %d", resp.StatusCode)
+	}
+	aNets := aList["networks"].([]any)
+	if len(aNets) != 1 || aNets[0].(map[string]any)["nwid"] != nwid {
+		t.Fatalf("scoped admin should only see %s, got: %v", nwid, aNets)
+	}
+	// Alice CAN read nwid, MUST BE FORBIDDEN (403) on nwid2
+	resp, _ = doReq("GET", "/api/networks/"+nwid, nil, aliceCookie, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("scoped admin should access assigned network %s, got %d", nwid, resp.StatusCode)
+	}
+	resp, _ = doReq("GET", "/api/networks/"+nwid2, nil, aliceCookie, "")
+	if resp.StatusCode != 403 {
+		t.Fatalf("scoped admin must be forbidden from unassigned network %s, got %d", nwid2, resp.StatusCode)
+	}
+	// Scoped admin cannot access global full backups or overwrite mail templates
+	resp, _ = doReq("GET", "/api/admin/backups", nil, aliceCookie, "")
+	if resp.StatusCode != 403 {
+		t.Fatalf("scoped admin should be forbidden from global backups, got %d", resp.StatusCode)
+	}
+	resp, _ = doReq("PUT", "/api/admin/mail/templates/invite_register", map[string]any{
+		"subject": "hacked", "title": "t", "bodyHtml": "<p>x</p>",
+	}, aliceCookie, "")
+	if resp.StatusCode != 403 {
+		t.Fatalf("scoped admin should be forbidden from editing mail templates, got %d", resp.StatusCode)
+	}
+
+	// Switch Alice's scope back to ALL -> now she sees all networks including nwid2
+	resp, _ = doReq("PUT", "/api/admin/users/"+aliceID+"/network-scope", map[string]any{
+		"scope": "ALL",
+	}, superCookie, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("set alice scope to ALL failed: %d", resp.StatusCode)
+	}
+	resp, _ = doReq("GET", "/api/networks/"+nwid2, nil, aliceCookie, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("global admin should access %s after scope=ALL, got %d", nwid2, resp.StatusCode)
+	}
+
+	// 8. Mail templates: list defaults, customize invite_register, verify rendering, and reset to default
+	resp, tplList := doReq("GET", "/api/admin/mail/templates", nil, superCookie, "")
+	if resp.StatusCode != 200 || len(tplList["templates"].([]any)) != 5 {
+		t.Fatalf("list mail templates failed (%d): %v", resp.StatusCode, tplList)
+	}
+	resp, tplUpd := doReq("PUT", "/api/admin/mail/templates/invite_register", map[string]any{
+		"subject":    "【自定义】欢迎加入 {{siteName}}",
+		"title":      "专属邀请函",
+		"bodyHtml":   "<p>你好，{{inviterName}} 邀你加入 {{siteName}}！</p>",
+		"actionText": "点此加入",
+	}, superCookie, "")
+	if resp.StatusCode != 200 || tplUpd["isCustomized"] != true {
+		t.Fatalf("update mail template failed (%d): %v", resp.StatusCode, tplUpd)
+	}
+	renderedSubj, renderedHTML := srv.renderMailTemplate(mail.TplInviteRegister, "JVN 虚拟网络平台", map[string]string{
+		"inviterName": "超级管理员",
+	}, "https://zt.example.com/register?invite=xyz")
+	if renderedSubj != "【自定义】欢迎加入 JVN 虚拟网络平台" || !strings.Contains(renderedHTML, "点此加入") || !strings.Contains(renderedHTML, "专属邀请函") {
+		t.Fatalf("custom mail template did not render as expected: subj=%q html=%s", renderedSubj, renderedHTML)
+	}
+
+	// Reset invite_register back to default
+	resp, tplReset := doReq("POST", "/api/admin/mail/templates/invite_register/reset", nil, superCookie, "")
+	if resp.StatusCode != 200 || tplReset["isCustomized"] != false {
+		t.Fatalf("reset mail template failed (%d): %v", resp.StatusCode, tplReset)
+	}
+	defSubj, _ := srv.renderMailTemplate(mail.TplInviteRegister, "JVN 虚拟网络平台", map[string]string{
+		"inviterName": "超级管理员",
+		"expiresDays": "7",
+	}, "https://zt.example.com/register?invite=xyz")
+	if defSubj != "[JVN 虚拟网络平台] 邀请您注册账号" {
+		t.Fatalf("expected restored default subject, got %q", defSubj)
 	}
 }

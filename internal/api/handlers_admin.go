@@ -27,8 +27,20 @@ import (
 // --- Users & Strict SuperAdmin / Admin Hierarchy ---
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
+	// Preload admin_managed_networks mapping in one query.
+	managedMap := map[string][]string{}
+	if mRows, err := s.store.DB.Query(`SELECT user_id, nwid FROM admin_managed_networks ORDER BY nwid ASC`); err == nil {
+		for mRows.Next() {
+			var uid, nwid string
+			if mRows.Scan(&uid, &nwid) == nil {
+				managedMap[uid] = append(managedMap[uid], nwid)
+			}
+		}
+		mRows.Close()
+	}
+
 	rows, err := s.store.DB.Query(`
-		SELECT u.id, u.username, u.name, u.email, u.role, u.is_active, u.two_factor_enabled,
+		SELECT u.id, u.username, u.name, u.email, u.role, u.admin_network_scope, u.is_active, u.two_factor_enabled,
 		       u.user_group_id, COALESCE(g.name, ''), u.expires_at, u.last_login_at, u.created_at,
 		       (SELECT COUNT(*) FROM networks n WHERE n.author_id = u.id AND n.organization_id IS NULL) AS net_count
 		FROM users u
@@ -43,25 +55,34 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 
 	users := []map[string]any{}
 	for rows.Next() {
-		var id, uname, name, email, role, grpName, createdAt string
+		var id, uname, name, email, role, scope, grpName, createdAt string
 		var active, tfa, netCnt int
 		var grpID sql.NullInt64
 		var exp, lastLogin sql.NullString
-		if rows.Scan(&id, &uname, &name, &email, &role, &active, &tfa, &grpID, &grpName, &exp, &lastLogin, &createdAt, &netCnt) == nil {
+		if rows.Scan(&id, &uname, &name, &email, &role, &scope, &active, &tfa, &grpID, &grpName, &exp, &lastLogin, &createdAt, &netCnt) == nil {
+			if scope != auth.AdminScopeSelected {
+				scope = auth.AdminScopeAll
+			}
+			managed := managedMap[id]
+			if managed == nil {
+				managed = []string{}
+			}
 			users = append(users, map[string]any{
-				"id":               id,
-				"username":         uname,
-				"name":             name,
-				"email":            email,
-				"role":             role,
-				"isActive":         active == 1,
-				"twoFactorEnabled": tfa == 1,
-				"userGroupId":      nullIntPtr(grpID),
-				"userGroupName":    grpName,
-				"expiresAt":        exp.String,
-				"lastLoginAt":      lastLogin.String,
-				"createdAt":        createdAt,
-				"networkCount":     netCnt,
+				"id":                id,
+				"username":          uname,
+				"name":              name,
+				"email":             email,
+				"role":              role,
+				"adminNetworkScope": scope,
+				"managedNetworkIds": managed,
+				"isActive":          active == 1,
+				"twoFactorEnabled":  tfa == 1,
+				"userGroupId":       nullIntPtr(grpID),
+				"userGroupName":     grpName,
+				"expiresAt":         exp.String,
+				"lastLoginAt":       lastLogin.String,
+				"createdAt":         createdAt,
+				"networkCount":      netCnt,
 			})
 		}
 	}
@@ -71,13 +92,15 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	actor := s.currentUser(r)
 	var req struct {
-		Username    string `json:"username"`
-		Name        string `json:"name"`
-		Email       string `json:"email"`
-		Password    string `json:"password"`
-		Role        string `json:"role"`
-		UserGroupID *int64 `json:"userGroupId"`
-		ExpiresAt   string `json:"expiresAt"`
+		Username          string   `json:"username"`
+		Name              string   `json:"name"`
+		Email             string   `json:"email"`
+		Password          string   `json:"password"`
+		Role              string   `json:"role"`
+		UserGroupID       *int64   `json:"userGroupId"`
+		ExpiresAt         string   `json:"expiresAt"`
+		AdminNetworkScope string   `json:"adminNetworkScope"`
+		ManagedNetworkIds []string `json:"managedNetworkIds"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "参数格式错误")
@@ -111,6 +134,21 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	scope := auth.AdminScopeAll
+	if role == auth.RoleAdmin && actor.IsSuperAdmin() && strings.EqualFold(strings.TrimSpace(req.AdminNetworkScope), auth.AdminScopeSelected) {
+		scope = auth.AdminScopeSelected
+	}
+
+	var grpArg any
+	if req.UserGroupID != nil && *req.UserGroupID > 0 {
+		grpArg = *req.UserGroupID
+	} else if role == auth.RoleUser || role == auth.RoleReadOnly {
+		var defID int64
+		if err := s.store.DB.QueryRow(`SELECT id FROM user_groups WHERE is_default = 1 LIMIT 1`).Scan(&defID); err == nil {
+			grpArg = defID
+		}
+	}
+
 	hash, err := crypto.HashPassword(req.Password)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -122,15 +160,38 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.ExpiresAt) != "" {
 		expArg = strings.TrimSpace(req.ExpiresAt)
 	}
-	_, err = s.store.DB.Exec(`
-		INSERT INTO users (id, username, name, email, password_hash, role, is_active, email_verified, user_group_id, expires_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)
-	`, uid, req.Username, req.Name, req.Email, hash, role, req.UserGroupID, expArg, now, now)
+	tx, err := s.store.DB.Begin()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "数据库事务失败")
+		return
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`
+		INSERT INTO users (id, username, name, email, password_hash, role, admin_network_scope, is_active, email_verified, user_group_id, expires_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)
+	`, uid, req.Username, req.Name, req.Email, hash, role, scope, grpArg, expArg, now, now)
 	if err != nil {
 		writeError(w, http.StatusConflict, "用户名或邮箱已存在")
 		return
 	}
-	s.logAudit(r, actor, "", "", "ADMIN_CREATE_USER", req.Username, map[string]any{"role": role})
+	if role == auth.RoleAdmin && scope == auth.AdminScopeSelected {
+		for _, nwid := range req.ManagedNetworkIds {
+			nwid = strings.TrimSpace(nwid)
+			if nwid == "" {
+				continue
+			}
+			_, _ = tx.Exec(`
+				INSERT OR IGNORE INTO admin_managed_networks (user_id, nwid, created_at)
+				SELECT ?, nwid, ? FROM networks WHERE nwid = ?
+			`, uid, now, nwid)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "保存用户失败")
+		return
+	}
+	s.logAudit(r, actor, "", "", "ADMIN_CREATE_USER", req.Username, map[string]any{"role": role, "scope": scope})
 	writeJSON(w, http.StatusCreated, map[string]any{"id": uid})
 }
 
@@ -227,7 +288,13 @@ func (s *Server) handleAdminChangeRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = s.store.DB.Exec(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`, req.Role, time.Now().UTC().Format(time.RFC3339Nano), targetID)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if req.Role != auth.RoleAdmin {
+		_, err = s.store.DB.Exec(`UPDATE users SET role = ?, admin_network_scope = 'ALL', updated_at = ? WHERE id = ?`, req.Role, now, targetID)
+		_, _ = s.store.DB.Exec(`DELETE FROM admin_managed_networks WHERE user_id = ?`, targetID)
+	} else {
+		_, err = s.store.DB.Exec(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`, req.Role, now, targetID)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "修改角色失败")
 		return
@@ -236,6 +303,116 @@ func (s *Server) handleAdminChangeRole(w http.ResponseWriter, r *http.Request) {
 		"from": target.Role, "to": req.Role,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleAdminUpdateNetworkScope configures whether an ADMIN manages ALL networks or SELECTED networks.
+// Strictly SUPER_ADMIN only.
+func (s *Server) handleAdminUpdateNetworkScope(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	targetID := r.PathValue("id")
+	target, err := auth.GetUserByID(r.Context(), s.store, targetID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if target.Role != auth.RoleAdmin {
+		writeError(w, http.StatusBadRequest, "仅可为「管理员」角色配置虚拟网络管辖范围")
+		return
+	}
+	var req struct {
+		Scope      string   `json:"scope"`      // ALL | SELECTED
+		NetworkIDs []string `json:"networkIds"` // used when scope == SELECTED
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	scope := strings.ToUpper(strings.TrimSpace(req.Scope))
+	if scope != auth.AdminScopeAll && scope != auth.AdminScopeSelected {
+		writeError(w, http.StatusBadRequest, "无效的管辖范围，仅支持 ALL（全部）或 SELECTED（指定网络）")
+		return
+	}
+
+	tx, err := s.store.DB.Begin()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "数据库事务失败")
+		return
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.Exec(`UPDATE users SET admin_network_scope = ?, updated_at = ? WHERE id = ?`, scope, now, targetID); err != nil {
+		writeError(w, http.StatusInternalServerError, "更新管理员管辖范围失败")
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM admin_managed_networks WHERE user_id = ?`, targetID); err != nil {
+		writeError(w, http.StatusInternalServerError, "重置管辖网络列表失败")
+		return
+	}
+
+	applied := []string{}
+	if scope == auth.AdminScopeSelected {
+		seen := map[string]bool{}
+		for _, rawID := range req.NetworkIDs {
+			nwid := strings.TrimSpace(rawID)
+			if nwid == "" || seen[nwid] {
+				continue
+			}
+			seen[nwid] = true
+			res, err := tx.Exec(`
+				INSERT OR IGNORE INTO admin_managed_networks (user_id, nwid, created_at)
+				SELECT ?, nwid, ? FROM networks WHERE nwid = ?
+			`, targetID, now, nwid)
+			if err == nil {
+				if aff, _ := res.RowsAffected(); aff > 0 {
+					applied = append(applied, nwid)
+				}
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "提交事务失败")
+		return
+	}
+	s.logAudit(r, actor, "", "", "ADMIN_NETWORK_SCOPE_UPDATED", target.Username, map[string]any{
+		"scope":      scope,
+		"networkIds": applied,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"scope":             scope,
+		"managedNetworkIds": applied,
+	})
+}
+
+// handleAdminNetworksSummary returns a fast SQLite-only list of all networks for SuperAdmin scope assignment.
+func (s *Server) handleAdminNetworksSummary(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.store.DB.Query(`
+		SELECT n.nwid, n.name, COALESCE(u.name, ''), COALESCE(o.name, ''), COALESCE(n.organization_id, '')
+		FROM networks n
+		LEFT JOIN users u ON u.id = n.author_id
+		LEFT JOIN organizations o ON o.id = n.organization_id
+		ORDER BY n.created_at DESC
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询网络列表失败")
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var nwid, name, authorName, orgName, orgID string
+		if rows.Scan(&nwid, &name, &authorName, &orgName, &orgID) == nil {
+			out = append(out, map[string]any{
+				"nwid":           nwid,
+				"name":           name,
+				"authorName":     authorName,
+				"orgName":        orgName,
+				"organizationId": orgID,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"networks": out})
 }
 
 func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -295,16 +472,17 @@ func (s *Server) handleTransferSuperAdmin(w http.ResponseWriter, r *http.Request
 	}
 	defer tx.Rollback()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	// Step 1: demote current SUPER_ADMIN to ADMIN (frees unique partial index slot)
-	if _, err := tx.Exec(`UPDATE users SET role = 'ADMIN', updated_at = ? WHERE id = ? AND role = 'SUPER_ADMIN'`, now, actor.ID); err != nil {
+	// Step 1: demote current SUPER_ADMIN to global ADMIN (frees unique partial index slot)
+	if _, err := tx.Exec(`UPDATE users SET role = 'ADMIN', admin_network_scope = 'ALL', updated_at = ? WHERE id = ? AND role = 'SUPER_ADMIN'`, now, actor.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, "转让失败")
 		return
 	}
-	// Step 2: promote target to SUPER_ADMIN
-	if _, err := tx.Exec(`UPDATE users SET role = 'SUPER_ADMIN', updated_at = ? WHERE id = ?`, now, target.ID); err != nil {
+	// Step 2: promote target to SUPER_ADMIN with unrestricted scope
+	if _, err := tx.Exec(`UPDATE users SET role = 'SUPER_ADMIN', admin_network_scope = 'ALL', updated_at = ? WHERE id = ?`, now, target.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, "转让失败")
 		return
 	}
+	_, _ = tx.Exec(`DELETE FROM admin_managed_networks WHERE user_id IN (?, ?)`, actor.ID, target.ID)
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "提交事务失败")
 		return
@@ -338,6 +516,7 @@ func (s *Server) handleAdminListGroups(w http.ResponseWriter, r *http.Request) {
 				"name":        name,
 				"description": desc,
 				"maxNetworks": maxNets,
+				"unlimited":   maxNets <= 0,
 				"isDefault":   isDef == 1,
 				"expiresAt":   exp.String,
 				"userCount":   userCnt,
@@ -348,10 +527,11 @@ func (s *Server) handleAdminListGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminCreateGroup(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
 	var req struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
-		MaxNetworks int    `json:"maxNetworks"`
+		MaxNetworks int    `json:"maxNetworks"` // 0 = unlimited personal networks
 		IsDefault   bool   `json:"isDefault"`
 		ExpiresAt   string `json:"expiresAt"`
 	}
@@ -359,9 +539,13 @@ func (s *Server) handleAdminCreateGroup(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if strings.TrimSpace(req.Name) == "" {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
 		writeError(w, http.StatusBadRequest, "用户组名称不能为空")
 		return
+	}
+	if req.MaxNetworks < 0 {
+		req.MaxNetworks = 0
 	}
 	if req.IsDefault {
 		_, _ = s.store.DB.Exec(`UPDATE user_groups SET is_default = 0`)
@@ -373,26 +557,93 @@ func (s *Server) handleAdminCreateGroup(w http.ResponseWriter, r *http.Request) 
 	res, err := s.store.DB.Exec(`
 		INSERT INTO user_groups (name, description, max_networks, is_default, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
-	`, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description), req.MaxNetworks, boolToIntLocal(req.IsDefault), expArg, time.Now().UTC().Format(time.RFC3339))
+	`, name, strings.TrimSpace(req.Description), req.MaxNetworks, boolToIntLocal(req.IsDefault), expArg, time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		writeError(w, http.StatusConflict, "同名用户组已存在")
 		return
 	}
 	id, _ := res.LastInsertId()
+	s.logAudit(r, actor, "", "", "USER_GROUP_CREATED", name, map[string]any{"maxNetworks": req.MaxNetworks})
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id})
 }
 
-func (s *Server) handleAdminDeleteGroup(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminUpdateGroup(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
 	id := r.PathValue("id")
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		MaxNetworks int    `json:"maxNetworks"` // 0 = unlimited personal networks
+		IsDefault   *bool  `json:"isDefault"`
+		ExpiresAt   string `json:"expiresAt"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "用户组名称不能为空")
+		return
+	}
+	if req.MaxNetworks < 0 {
+		req.MaxNetworks = 0
+	}
+	var curDefault int
+	if err := s.store.DB.QueryRow(`SELECT is_default FROM user_groups WHERE id = ?`, id).Scan(&curDefault); err != nil {
+		writeError(w, http.StatusNotFound, "用户组不存在")
+		return
+	}
+	newDefault := curDefault
+	if req.IsDefault != nil {
+		if *req.IsDefault {
+			_, _ = s.store.DB.Exec(`UPDATE user_groups SET is_default = 0`)
+			newDefault = 1
+		} else {
+			newDefault = 0
+		}
+	}
+	var expArg any
+	if strings.TrimSpace(req.ExpiresAt) != "" {
+		expArg = strings.TrimSpace(req.ExpiresAt)
+	}
+	_, err := s.store.DB.Exec(`
+		UPDATE user_groups
+		SET name = ?, description = ?, max_networks = ?, is_default = ?, expires_at = ?
+		WHERE id = ?
+	`, name, strings.TrimSpace(req.Description), req.MaxNetworks, newDefault, expArg, id)
+	if err != nil {
+		writeError(w, http.StatusConflict, "同名用户组已存在")
+		return
+	}
+	s.logAudit(r, actor, "", "", "USER_GROUP_UPDATED", name, map[string]any{"maxNetworks": req.MaxNetworks})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAdminDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	id := r.PathValue("id")
+	var isDef int
+	var name string
+	if err := s.store.DB.QueryRow(`SELECT name, is_default FROM user_groups WHERE id = ?`, id).Scan(&name, &isDef); err != nil {
+		writeError(w, http.StatusNotFound, "用户组不存在")
+		return
+	}
+	if isDef == 1 {
+		writeError(w, http.StatusBadRequest, "默认用户组不能直接删除，请先将其他用户组设为默认")
+		return
+	}
 	_, _ = s.store.DB.Exec(`DELETE FROM user_groups WHERE id = ?`, id)
+	s.logAudit(r, actor, "", "", "USER_GROUP_DELETED", name, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.store.DB.Query(`
-		SELECT i.id, i.token, i.email, i.role, i.max_uses, i.used_count, i.expires_at, i.created_at, COALESCE(u.name,'')
+		SELECT i.id, i.token, i.email, i.role, i.user_group_id, COALESCE(g.name, ''), i.max_uses, i.used_count, i.expires_at, i.created_at, COALESCE(u.name,'')
 		FROM invitations i
 		LEFT JOIN users u ON u.id = i.invited_by_id
+		LEFT JOIN user_groups g ON g.id = i.user_group_id
 		WHERE i.organization_id IS NULL
 		ORDER BY i.id DESC LIMIT 100
 	`)
@@ -404,20 +655,23 @@ func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) 
 	out := []map[string]any{}
 	for rows.Next() {
 		var id int64
-		var tok, email, role, exp, cr, by string
+		var grpID sql.NullInt64
+		var tok, email, role, grpName, exp, cr, by string
 		var maxU, used int
-		if rows.Scan(&id, &tok, &email, &role, &maxU, &used, &exp, &cr, &by) == nil {
+		if rows.Scan(&id, &tok, &email, &role, &grpID, &grpName, &maxU, &used, &exp, &cr, &by) == nil {
 			out = append(out, map[string]any{
-				"id":        id,
-				"token":     tok,
-				"email":     email,
-				"role":      role,
-				"maxUses":   maxU,
-				"usedCount": used,
-				"expiresAt": exp,
-				"createdAt": cr,
-				"invitedBy": by,
-				"url":       fmt.Sprintf("%s/register?invite=%s", s.requestOrigin(r), tok),
+				"id":            id,
+				"token":         tok,
+				"email":         email,
+				"role":          role,
+				"userGroupId":   nullIntPtr(grpID),
+				"userGroupName": grpName,
+				"maxUses":       maxU,
+				"usedCount":     used,
+				"expiresAt":     exp,
+				"createdAt":     cr,
+				"invitedBy":     by,
+				"url":           fmt.Sprintf("%s/register?invite=%s", s.requestOrigin(r), tok),
 			})
 		}
 	}
@@ -439,8 +693,10 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	role := auth.RoleUser
+	roleName := "普通用户"
 	if req.Role == auth.RoleReadOnly {
 		role = auth.RoleReadOnly
+		roleName = "只读用户"
 	}
 	if req.MaxUses <= 0 {
 		req.MaxUses = 1
@@ -448,13 +704,17 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	if req.ExpiresDays <= 0 {
 		req.ExpiresDays = 7
 	}
+	var grpArg any
+	if req.UserGroupID != nil && *req.UserGroupID > 0 {
+		grpArg = *req.UserGroupID
+	}
 	tok, _ := crypto.RandomBase64URL(20)
 	exp := time.Now().UTC().AddDate(0, 0, req.ExpiresDays).Format(time.RFC3339)
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := s.store.DB.Exec(`
 		INSERT INTO invitations (token, email, role, user_group_id, max_uses, invited_by_id, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, tok, strings.ToLower(strings.TrimSpace(req.Email)), role, req.UserGroupID, req.MaxUses, actor.ID, exp, now)
+	`, tok, strings.ToLower(strings.TrimSpace(req.Email)), role, grpArg, req.MaxUses, actor.ID, exp, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "创建邀请失败")
 		return
@@ -463,11 +723,14 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	if req.SendMail && strings.TrimSpace(req.Email) != "" {
 		mcfg, siteName, _ := s.loadMailConfig()
 		if mcfg.Host != "" {
-			html := mail.RenderTemplate(siteName, "账号注册邀请",
-				fmt.Sprintf("<p>%s 邀请您注册 %s 管理平台，请点击下方按钮完成账号创建。</p>", actor.Name, siteName),
-				"立即注册", inviteURL)
+			subj, html := s.renderMailTemplate(mail.TplInviteRegister, siteName, map[string]string{
+				"siteName":    siteName,
+				"inviterName": actor.Name,
+				"roleName":    roleName,
+				"expiresDays": strconv.Itoa(req.ExpiresDays),
+			}, inviteURL)
 			go func() {
-				_ = mail.SendHTML(mcfg, strings.TrimSpace(req.Email), fmt.Sprintf("[%s] 邀请您注册账号", siteName), html)
+				_ = mail.SendHTML(mcfg, strings.TrimSpace(req.Email), subj, html)
 			}()
 		}
 	}
@@ -569,6 +832,11 @@ func (s *Server) handleAdminTestController(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAdminUnlinkedNetworks(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可查看未归属控制器网络")
+		return
+	}
 	ids, err := s.zt.ListNetworkIDs(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "读取控制器网络失败："+err.Error())
@@ -608,6 +876,10 @@ func (s *Server) handleAdminUnlinkedNetworks(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleAdminAdoptNetwork(w http.ResponseWriter, r *http.Request) {
 	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可接管控制器网络")
+		return
+	}
 	var req struct {
 		NWID           string `json:"nwid"`
 		AuthorID       string `json:"authorId"`
@@ -761,6 +1033,10 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleAdminUpdateMail(w http.ResponseWriter, r *http.Request) {
 	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可修改 SMTP 邮件配置")
+		return
+	}
 	var req mail.Config
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "参数错误")
@@ -801,13 +1077,158 @@ func (s *Server) handleAdminTestMail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mcfg, siteName, _ := s.loadMailConfig()
-	html := mail.RenderTemplate(siteName, "SMTP 邮件配置测试",
-		"<p>恭喜！这是一封来自 ZTONET 控制平台的测试邮件，说明您的 SMTP 服务已配置成功。</p>", "", "")
-	if err := mail.SendHTML(mcfg, strings.TrimSpace(req.To), fmt.Sprintf("[%s] SMTP 测试邮件", siteName), html); err != nil {
+	subj, html := s.renderMailTemplate(mail.TplSMTPTest, siteName, map[string]string{
+		"siteName": siteName,
+	}, "")
+	if err := mail.SendHTML(mcfg, strings.TrimSpace(req.To), subj, html); err != nil {
 		writeError(w, http.StatusBadGateway, "发送测试邮件失败："+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "测试邮件已成功发送"})
+}
+
+// --- Customizable Mail Templates ---
+
+func (s *Server) handleAdminListMailTemplates(w http.ResponseWriter, r *http.Request) {
+	_, siteName, _ := s.loadMailConfig()
+	custom := map[string]struct {
+		subject, title, body, action, updatedAt string
+	}{}
+	if rows, err := s.store.DB.Query(`SELECT template_key, subject, title, body_html, action_text, updated_at FROM mail_templates`); err == nil {
+		for rows.Next() {
+			var k, subj, title, body, act, upd string
+			if rows.Scan(&k, &subj, &title, &body, &act, &upd) == nil {
+				custom[k] = struct{ subject, title, body, action, updatedAt string }{subj, title, body, act, upd}
+			}
+		}
+		rows.Close()
+	}
+
+	defs := mail.DefaultTemplates()
+	out := make([]map[string]any, 0, len(defs))
+	for _, def := range defs {
+		subj, title, body, act := def.Subject, def.Title, def.BodyHTML, def.ActionText
+		isCust := false
+		upd := ""
+		if c, ok := custom[def.Key]; ok {
+			subj, title, body, act, upd = c.subject, c.title, c.body, c.action, c.updatedAt
+			isCust = true
+		}
+		out = append(out, map[string]any{
+			"key":               def.Key,
+			"name":              def.Name,
+			"description":       def.Description,
+			"hasActionButton":   def.HasActionButton,
+			"variables":         def.Variables,
+			"subject":           subj,
+			"title":             title,
+			"bodyHtml":          body,
+			"actionText":        act,
+			"defaultSubject":    def.Subject,
+			"defaultTitle":      def.Title,
+			"defaultBodyHtml":   def.BodyHTML,
+			"defaultActionText": def.ActionText,
+			"isCustomized":      isCust,
+			"updatedAt":         upd,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"siteName":  siteName,
+		"templates": out,
+	})
+}
+
+func (s *Server) handleAdminUpdateMailTemplate(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可修改邮件模板")
+		return
+	}
+	key := strings.TrimSpace(r.PathValue("key"))
+	def, ok := mail.DefaultTemplate(key)
+	if !ok {
+		writeError(w, http.StatusNotFound, "指定的邮件模板不存在")
+		return
+	}
+	var req struct {
+		Subject    string `json:"subject"`
+		Title      string `json:"title"`
+		BodyHTML   string `json:"bodyHtml"`
+		ActionText string `json:"actionText"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	subj := strings.TrimSpace(req.Subject)
+	body := strings.TrimSpace(req.BodyHTML)
+	if subj == "" || body == "" {
+		writeError(w, http.StatusBadRequest, "邮件主题与正文模板不能为空")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	actionText := strings.TrimSpace(req.ActionText)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	// If identical to built-in default, remove override row so isCustomized stays accurate.
+	if subj == def.Subject && title == def.Title && body == def.BodyHTML && actionText == def.ActionText {
+		_, _ = s.store.DB.Exec(`DELETE FROM mail_templates WHERE template_key = ?`, key)
+		s.logAudit(r, actor, "", "", "MAIL_TEMPLATE_RESET", key, nil)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isCustomized": false})
+		return
+	}
+
+	_, err := s.store.DB.Exec(`
+		INSERT INTO mail_templates (template_key, subject, title, body_html, action_text, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(template_key) DO UPDATE SET
+			subject = excluded.subject,
+			title = excluded.title,
+			body_html = excluded.body_html,
+			action_text = excluded.action_text,
+			updated_at = excluded.updated_at
+	`, key, subj, title, body, actionText, now)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "保存邮件模板失败")
+		return
+	}
+	s.logAudit(r, actor, "", "", "MAIL_TEMPLATE_UPDATED", key, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isCustomized": true, "updatedAt": now})
+}
+
+func (s *Server) handleAdminResetMailTemplate(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可恢复邮件模板")
+		return
+	}
+	key := strings.TrimSpace(r.PathValue("key"))
+	def, ok := mail.DefaultTemplate(key)
+	if !ok {
+		writeError(w, http.StatusNotFound, "指定的邮件模板不存在")
+		return
+	}
+	_, _ = s.store.DB.Exec(`DELETE FROM mail_templates WHERE template_key = ?`, key)
+	s.logAudit(r, actor, "", "", "MAIL_TEMPLATE_RESET", key, nil)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"isCustomized": false,
+		"subject":      def.Subject,
+		"title":        def.Title,
+		"bodyHtml":     def.BodyHTML,
+		"actionText":   def.ActionText,
+	})
+}
+
+func (s *Server) handleAdminResetAllMailTemplates(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可恢复邮件模板")
+		return
+	}
+	_, _ = s.store.DB.Exec(`DELETE FROM mail_templates`)
+	s.logAudit(r, actor, "", "", "MAIL_TEMPLATES_RESET_ALL", "all", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminGetOIDC(w http.ResponseWriter, r *http.Request) {
@@ -1125,6 +1546,7 @@ func (s *Server) handleAdminResetPlanet(w http.ResponseWriter, r *http.Request) 
 // --- Status Events & Audit Logs ---
 
 func (s *Server) handleAdminStatusEvents(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 500 {
 		limit = 100
@@ -1134,6 +1556,11 @@ func (s *Server) handleAdminStatusEvents(w http.ResponseWriter, r *http.Request)
 
 	where := "1=1"
 	args := []any{}
+	if actor.IsScopedAdmin() {
+		netCond, netArgs := accessibleNetworksSQL(actor)
+		where += " AND e.nwid IN (SELECT n.nwid FROM networks n WHERE " + netCond + ")"
+		args = append(args, netArgs...)
+	}
 	if nwidFilter != "" {
 		where += " AND e.nwid = ?"
 		args = append(args, nwidFilter)
@@ -1181,6 +1608,7 @@ func (s *Server) handleAdminClearStatusEvents(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 500 {
 		limit = 100
@@ -1188,6 +1616,11 @@ func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
 	actionFilter := strings.TrimSpace(r.URL.Query().Get("action"))
 	where := "1=1"
 	args := []any{}
+	if actor.IsScopedAdmin() {
+		netCond, netArgs := accessibleNetworksSQL(actor)
+		where += " AND (nwid = '' OR nwid IN (SELECT n.nwid FROM networks n WHERE " + netCond + "))"
+		args = append(args, netArgs...)
+	}
 	if actionFilter != "" {
 		where += " AND action LIKE ?"
 		args = append(args, "%"+actionFilter+"%")
@@ -1219,6 +1652,11 @@ func (s *Server) handleAdminAuditLogs(w http.ResponseWriter, r *http.Request) {
 // --- Backup & Restore ---
 
 func (s *Server) handleAdminListBackups(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可查看全库备份")
+		return
+	}
 	list, err := backup.List(s.cfg.BackupDir)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取备份列表失败")
@@ -1229,6 +1667,10 @@ func (s *Server) handleAdminListBackups(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleAdminCreateBackup(w http.ResponseWriter, r *http.Request) {
 	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可创建全库备份")
+		return
+	}
 	var req struct {
 		IncludeController bool `json:"includeController"`
 	}
@@ -1243,6 +1685,11 @@ func (s *Server) handleAdminCreateBackup(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAdminDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
+	if !actor.HasGlobalNetworkScope() {
+		writeError(w, http.StatusForbidden, "仅超级管理员或全局管辖范围的管理员可下载全库备份")
+		return
+	}
 	full, err := backup.SafePath(s.cfg.BackupDir, r.PathValue("filename"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

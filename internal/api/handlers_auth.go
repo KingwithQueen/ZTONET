@@ -322,8 +322,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	} else if enableReg != 1 {
 		writeError(w, http.StatusForbidden, "当前系统已关闭公开注册，请联系管理员获取邀请链接")
 		return
-	} else {
-		// Assign default user group
+	}
+	if !grpID.Valid {
+		// Assign default user group when none was specified by an invitation.
 		_ = s.store.DB.QueryRow(`SELECT id FROM user_groups WHERE is_default = 1 LIMIT 1`).Scan(&grpID)
 	}
 
@@ -390,11 +391,13 @@ func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 			crypto.SHA256Hex(rawTok), uid, now.Add(30*time.Minute).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
 
 		resetURL := fmt.Sprintf("%s/reset-password?token=%s", s.requestOrigin(r), url.QueryEscape(rawTok))
-		html := mail.RenderTemplate(siteName, "重置登录密码",
-			fmt.Sprintf("<p>您好，%s：</p><p>我们收到了您的密码重置请求。请点击下方按钮在 30 分钟内设置新密码。如非本人操作请忽略此邮件。</p>", name),
-			"重置密码", resetURL)
+		subj, html := s.renderMailTemplate(mail.TplPasswordReset, siteName, map[string]string{
+			"siteName":      siteName,
+			"userName":      name,
+			"expireMinutes": "30",
+		}, resetURL)
 		go func() {
-			_ = mail.SendHTML(mcfg, email, fmt.Sprintf("[%s] 密码重置链接", siteName), html)
+			_ = mail.SendHTML(mcfg, email, subj, html)
 		}()
 	}
 	// Always return 200 to prevent email enumeration.
