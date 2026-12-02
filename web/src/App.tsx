@@ -171,6 +171,7 @@ function AppShell() {
         onLoggedIn={(u) => {
           setBootstrap({ ...bootstrap, needsSetup: false });
           setUser(u);
+          loadSession();
           navigate('/');
         }}
       />
@@ -335,7 +336,7 @@ function AppShell() {
           <div className="brand-mark">ZT</div>
           <div>
             <div className="brand-title">{bootstrap.siteName || 'ZTONET'}</div>
-            <div className="brand-sub">v{bootstrap.version}</div>
+            <div className="brand-sub">{bootstrap.version?.startsWith('v') ? bootstrap.version : `v${bootstrap.version}`}</div>
           </div>
         </div>
 

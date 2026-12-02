@@ -77,7 +77,7 @@ export function AdminPage({ user, onUserRefresh }: { user: User; onUserRefresh: 
       {tab === 'controller' && <AdminControllerTab isSuper={isSuper} />}
       {tab === 'planet' && <AdminPlanetTab isSuper={isSuper} />}
       {tab === 'logs' && <AdminLogsTab isSuper={isSuper} />}
-      {tab === 'system' && <AdminSystemTab isSuper={isSuper} />}
+      {tab === 'system' && <AdminSystemTab isSuper={isSuper} onSettingsSaved={onUserRefresh} />}
       {tab === 'backup' && <AdminBackupTab isSuper={isSuper} />}
     </div>
   );
@@ -825,7 +825,7 @@ function AdminLogsTab({ isSuper }: { isSuper: boolean }) {
 }
 
 // ===== Tab 5: Global Settings, SMTP Mail & OIDC SSO =====
-function AdminSystemTab({ isSuper }: { isSuper: boolean }) {
+function AdminSystemTab({ isSuper, onSettingsSaved }: { isSuper: boolean; onSettingsSaved: () => void }) {
   const { push } = useToast();
   const [cfg, setCfg] = useState<Record<string, any>>({});
   const [smtpPass, setSmtpPass] = useState('');
@@ -843,8 +843,12 @@ function AdminSystemTab({ isSuper }: { isSuper: boolean }) {
   const saveGlobal = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api('/api/admin/settings', { method: 'PUT', body: cfg });
-      push('系统全局设置已保存', 'ok');
+      const res = await api<{ siteName?: string }>('/api/admin/settings', { method: 'PUT', body: cfg });
+      if (res.siteName) {
+        setCfg((prev) => ({ ...prev, siteName: res.siteName }));
+      }
+      onSettingsSaved();
+      push('系统全局设置已保存并立即生效', 'ok');
     } catch (e) {
       push((e as Error).message, 'err');
     }
@@ -896,7 +900,17 @@ function AdminSystemTab({ isSuper }: { isSuper: boolean }) {
         <div className="card-body">
           <form onSubmit={saveGlobal}>
             <div className="form-grid">
-              <div className="field"><label>站点名称</label><input className="input" disabled={!isSuper} value={cfg.siteName || ''} onChange={(e) => setCfg({ ...cfg, siteName: e.target.value })} /></div>
+              <div className="field">
+                <label>网站 / 平台名称（显示于左上角与浏览器标题）</label>
+                <input
+                  className="input"
+                  disabled={!isSuper}
+                  placeholder="ZTONET"
+                  value={cfg.siteName || ''}
+                  onChange={(e) => setCfg({ ...cfg, siteName: e.target.value })}
+                />
+                <div className="field-hint">仅超级管理员可修改，留空保存将恢复默认名称 ZTONET</div>
+              </div>
               <div className="field"><label>后台状态轮询间隔（秒，建议 10-15）</label><input className="input mono" type="number" min={5} max={120} disabled={!isSuper} value={cfg.memberStatusLogSampleInterval || 15} onChange={(e) => setCfg({ ...cfg, memberStatusLogSampleInterval: Number(e.target.value) })} /></div>
               <div className="field"><label>上下线日志保留天数</label><input className="input mono" type="number" min={1} disabled={!isSuper} value={cfg.memberStatusLogRetentionDays || 30} onChange={(e) => setCfg({ ...cfg, memberStatusLogRetentionDays: Number(e.target.value) })} /></div>
               <div className="field"><label>审计日志保留天数</label><input className="input mono" type="number" min={1} disabled={!isSuper} value={cfg.activityLogRetentionDays || 90} onChange={(e) => setCfg({ ...cfg, activityLogRetentionDays: Number(e.target.value) })} /></div>

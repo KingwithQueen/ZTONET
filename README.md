@@ -74,6 +74,15 @@ sudo ./deploy/install.sh
 默认监听 `http://<服务器IP>:3000`，首次打开浏览器将自动进入**唯一超级管理员初始化向导**。
 若已安装本地 `zerotier-one`，ZTONET 会自动读取 `/var/lib/zerotier-one/authtoken.secret` 完成对接。
 
+**原生平滑升级（保留现有 `/var/lib/ztonet` 数据与 `/etc/ztonet/ztonet.env` 配置）：**
+
+```bash
+cd /path/to/ZTONET
+git pull origin 主要
+make build
+sudo ./deploy/install.sh
+```
+
 ### 3. 从现有 ZTNET (PostgreSQL) 迁移
 
 可在超级管理员 Web 后台 **「系统管理 → 备份与 ZTNET 迁移」** 中可视化预览并导入，也可在终端运行：

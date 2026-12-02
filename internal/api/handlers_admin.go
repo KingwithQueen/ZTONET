@@ -719,6 +719,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "参数错误")
 		return
 	}
+	req.SiteName = strings.TrimSpace(req.SiteName)
 	if req.SiteName == "" {
 		req.SiteName = "ZTONET"
 	}
@@ -743,7 +744,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			activity_log_retention_days = ?, notify_new_member = ?, notify_user_register = ?,
 			updated_at = ?
 		WHERE id = 1
-	`, strings.TrimSpace(req.SiteName), boolToIntLocal(req.EnableRegistration), boolToIntLocal(req.EnablePersonalNetworks),
+	`, req.SiteName, boolToIntLocal(req.EnableRegistration), boolToIntLocal(req.EnablePersonalNetworks),
 		boolToIntLocal(req.WelcomeMessageEnabled), req.WelcomeMessageTitle, req.WelcomeMessageBody,
 		boolToIntLocal(req.MemberStatusLogEnabled), req.MemberStatusLogRetentionDays,
 		req.MemberStatusLogSampleInterval, boolToIntLocal(req.MemberStatusLogConnectionChanges),
@@ -755,7 +756,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	s.monitor.TriggerSync()
 	s.logAudit(r, actor, "", "", "GLOBAL_SETTINGS_UPDATED", req.SiteName, nil)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "siteName": req.SiteName})
 }
 
 func (s *Server) handleAdminUpdateMail(w http.ResponseWriter, r *http.Request) {

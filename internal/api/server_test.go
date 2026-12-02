@@ -326,4 +326,21 @@ func TestEndToEndRBACAndMemberAccuracy(t *testing.T) {
 	if resp.StatusCode != 200 || len(v1Res["networks"].([]any)) != 1 {
 		t.Fatalf("v1 list networks failed: %d %v", resp.StatusCode, v1Res)
 	}
+
+	// 5. SuperAdmin updates siteName and /api/public/bootstrap reflects it immediately
+	resp, setRes := doReq("PUT", "/api/admin/settings", map[string]any{
+		"siteName":                      "  JVN 虚拟网络平台  ",
+		"enablePersonalNetworks":        true,
+		"memberStatusLogEnabled":        true,
+		"memberStatusLogRetentionDays":  30,
+		"memberStatusLogSampleInterval": 15,
+		"activityLogRetentionDays":      90,
+	}, superCookie, "")
+	if resp.StatusCode != 200 || setRes["siteName"] != "JVN 虚拟网络平台" {
+		t.Fatalf("update siteName failed (%d): %v", resp.StatusCode, setRes)
+	}
+	resp, bootRes := doReq("GET", "/api/public/bootstrap", nil, nil, "")
+	if resp.StatusCode != 200 || bootRes["siteName"] != "JVN 虚拟网络平台" {
+		t.Fatalf("bootstrap did not reflect updated siteName: %v", bootRes)
+	}
 }

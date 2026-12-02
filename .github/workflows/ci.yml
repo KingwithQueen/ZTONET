@@ -3,6 +3,7 @@ name: CI & Build
 on:
   push:
     branches: ["主要", "main"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -36,8 +37,13 @@ jobs:
       - name: Cross-Compile Static Linux Binaries
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=${GITHUB_REF_NAME}" -o dist/ztonet-linux-amd64 ./cmd/ztonet
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.Version=${GITHUB_REF_NAME}" -o dist/ztonet-linux-arm64 ./cmd/ztonet
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            BUILD_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            BUILD_VERSION="$(sed -n 's/^VERSION ?= //p' Makefile)"
+          fi
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=${BUILD_VERSION}" -o dist/ztonet-linux-amd64 ./cmd/ztonet
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.Version=${BUILD_VERSION}" -o dist/ztonet-linux-arm64 ./cmd/ztonet
           ls -lh dist/
 
       - name: Upload Binaries
