@@ -9,7 +9,7 @@ LDFLAGS := -s -w -X main.Version=$(VERSION)
 all: build
 
 frontend:
-	cd web && npm install && npm run build
+	cd web && npm ci && npm run build
 	touch internal/web/dist/.gitkeep
 
 backend:
