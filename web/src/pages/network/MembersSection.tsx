@@ -1,9 +1,14 @@
 // Copyright (C) 2026 ZTONET Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
+  ArrowDown,
+  ArrowDownWideNarrow,
+  ArrowUp,
+  ArrowUpDown,
+  ArrowUpNarrowWide,
   Download,
   History,
   Plus,
@@ -27,6 +32,46 @@ import {
 import { CopyMono, MemberStatusCell, Modal, useToast } from '../../components/UI';
 
 type StatusFilter = 'all' | 'online' | 'direct' | 'relay' | 'offline' | 'pending' | 'stashed';
+type MemberSortBy = 'nodeId' | 'name';
+type SortDir = 'asc' | 'desc';
+
+interface MemberSortPrefs {
+  sortBy: MemberSortBy;
+  sortDir: SortDir;
+  onlineFirst: boolean;
+}
+
+const MEMBER_SORT_STORAGE_KEY = 'ztonet.memberSort.v1';
+
+function loadSortPrefs(): MemberSortPrefs {
+  try {
+    const raw = localStorage.getItem(MEMBER_SORT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<MemberSortPrefs>;
+      const sortBy: MemberSortBy = parsed.sortBy === 'name' ? 'name' : 'nodeId';
+      const sortDir: SortDir = parsed.sortDir === 'desc' ? 'desc' : 'asc';
+      const onlineFirst = typeof parsed.onlineFirst === 'boolean' ? parsed.onlineFirst : true;
+      return { sortBy, sortDir, onlineFirst };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { sortBy: 'nodeId', sortDir: 'asc', onlineFirst: true };
+}
+
+function getStatusSortRank(status: ConnectionStatus): number {
+  switch (status) {
+    case 'CONTROLLER':
+    case 'DIRECT_LAN':
+    case 'DIRECT_WAN':
+      return 0; // 在线（直连 / 控制器本机）
+    case 'RELAY':
+      return 1; // 中继
+    case 'OFFLINE':
+    default:
+      return 2; // 离线
+  }
+}
 
 export function MembersSection({
   network,
@@ -44,6 +89,7 @@ export function MembersSection({
 
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [search, setSearch] = useState('');
+  const [sortPrefs, setSortPrefs] = useState<MemberSortPrefs>(loadSortPrefs);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [addIpFor, setAddIpFor] = useState<string | null>(null);
   const [newIpVal, setNewIpVal] = useState('');
@@ -55,6 +101,33 @@ export function MembersSection({
   // Per-member status history modal
   const [historyNode, setHistoryNode] = useState<MemberItem | null>(null);
   const [historyEvents, setHistoryEvents] = useState<{ id: number; fromStatus: ConnectionStatus; toStatus: ConnectionStatus; physicalAddress: string; latency: number; createdAt: string }[]>([]);
+
+  const updateSortPrefs = useCallback((patch: Partial<MemberSortPrefs>) => {
+    setSortPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(MEMBER_SORT_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleColumnSort = useCallback((col: MemberSortBy) => {
+    setSortPrefs((prev) => {
+      const next: MemberSortPrefs =
+        prev.sortBy === col
+          ? { ...prev, sortDir: prev.sortDir === 'asc' ? 'desc' : 'asc' }
+          : { ...prev, sortBy: col, sortDir: 'asc' };
+      try {
+        localStorage.setItem(MEMBER_SORT_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const load = useCallback(async (sync = false) => {
     try {
@@ -200,27 +273,72 @@ export function MembersSection({
     URL.revokeObjectURL(url);
   };
 
-  const filtered = members.filter((m) => {
-    if (filter === 'online' && !m.online) return false;
-    if (filter === 'direct' && !(m.conStatus === 'DIRECT_LAN' || m.conStatus === 'DIRECT_WAN' || m.conStatus === 'CONTROLLER')) return false;
-    if (filter === 'relay' && m.conStatus !== 'RELAY') return false;
-    if (filter === 'offline' && m.online) return false;
-    if (filter === 'pending' && m.authorized) return false;
+  const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      m.nodeId.toLowerCase().includes(q) ||
-      m.name.toLowerCase().includes(q) ||
-      m.description.toLowerCase().includes(q) ||
-      m.notes.toLowerCase().includes(q) ||
-      m.physicalAddress.toLowerCase().includes(q) ||
-      m.ipAssignments.some((ip) => ip.toLowerCase().includes(q))
-    );
-  });
+    const list = members.filter((m) => {
+      if (filter === 'online' && !m.online) return false;
+      if (filter === 'direct' && !(m.conStatus === 'DIRECT_LAN' || m.conStatus === 'DIRECT_WAN' || m.conStatus === 'CONTROLLER')) return false;
+      if (filter === 'relay' && m.conStatus !== 'RELAY') return false;
+      if (filter === 'offline' && m.online) return false;
+      if (filter === 'pending' && m.authorized) return false;
+      if (!q) return true;
+      return (
+        m.nodeId.toLowerCase().includes(q) ||
+        m.name.toLowerCase().includes(q) ||
+        m.description.toLowerCase().includes(q) ||
+        m.notes.toLowerCase().includes(q) ||
+        m.physicalAddress.toLowerCase().includes(q) ||
+        m.ipAssignments.some((ip) => ip.toLowerCase().includes(q))
+      );
+    });
+
+    const dir = sortPrefs.sortDir === 'desc' ? -1 : 1;
+    const compareText = (a: string, b: string) =>
+      a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' });
+
+    return [...list].sort((a, b) => {
+      if (sortPrefs.onlineFirst) {
+        const ra = getStatusSortRank(a.conStatus);
+        const rb = getStatusSortRank(b.conStatus);
+        if (ra !== rb) return ra - rb;
+      }
+
+      if (sortPrefs.sortBy === 'name') {
+        const nameA = a.name.trim();
+        const nameB = b.name.trim();
+        const descA = a.description.trim();
+        const descB = b.description.trim();
+        const primaryA = nameA || descA;
+        const primaryB = nameB || descB;
+        // Keep completely unnamed nodes at the bottom regardless of asc/desc
+        if (!primaryA && primaryB) return 1;
+        if (primaryA && !primaryB) return -1;
+        if (primaryA && primaryB) {
+          const cmpPrimary = compareText(primaryA, primaryB);
+          if (cmpPrimary !== 0) return cmpPrimary * dir;
+          if (descA !== descB) {
+            const cmpDesc = compareText(descA, descB);
+            if (cmpDesc !== 0) return cmpDesc * dir;
+          }
+        }
+        return a.nodeId.localeCompare(b.nodeId);
+      }
+
+      const cmpNode = a.nodeId.localeCompare(b.nodeId);
+      return cmpNode * dir;
+    });
+  }, [members, filter, search, sortPrefs]);
 
   const canWrite = network.permissions.canWrite;
   const tagDefs = Object.entries(network.tagsByName || {});
   const capDefs = Object.entries(network.capabilitiesByName || {});
+
+  const renderSortIcon = (col: MemberSortBy) => {
+    if (sortPrefs.sortBy !== col) {
+      return <ArrowUpDown size={12} style={{ opacity: 0.45 }} />;
+    }
+    return sortPrefs.sortDir === 'asc' ? <ArrowUp size={12} /> : <ArrowDown size={12} />;
+  };
 
   return (
     <div>
@@ -266,6 +384,35 @@ export function MembersSection({
         </div>
 
         <div className="toolbar-group">
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <select
+              className="select input-sm"
+              style={{ width: 'auto', minWidth: 128 }}
+              aria-label="成员排序方式"
+              value={sortPrefs.sortBy}
+              onChange={(e) => updateSortPrefs({ sortBy: e.target.value as MemberSortBy })}
+            >
+              <option value="nodeId">按节点地址排序</option>
+              <option value="name">按名称 / 描述排序</option>
+            </select>
+            <button
+              className="btn btn-sm"
+              type="button"
+              onClick={() => updateSortPrefs({ sortDir: sortPrefs.sortDir === 'asc' ? 'desc' : 'asc' })}
+              title={sortPrefs.sortDir === 'asc' ? '当前升序，点击切换为降序' : '当前降序，点击切换为升序'}
+            >
+              {sortPrefs.sortDir === 'asc' ? <ArrowUpNarrowWide size={13} /> : <ArrowDownWideNarrow size={13} />}
+              {sortPrefs.sortDir === 'asc' ? '升序' : '降序'}
+            </button>
+            <button
+              type="button"
+              className={`filter-pill ${sortPrefs.onlineFirst ? 'active' : ''}`}
+              onClick={() => updateSortPrefs({ onlineFirst: !sortPrefs.onlineFirst })}
+              title="开启后将直连在线节点置于最上方，中继次之，离线在最下方；同状态内按所选字段稳定排序"
+            >
+              在线置顶
+            </button>
+          </div>
           <span
             className={`badge ${telemetryExtended ? 'badge-ok' : 'badge-off'}`}
             title={
@@ -307,8 +454,28 @@ export function MembersSection({
               <thead>
                 <tr>
                   <th style={{ width: 52, textAlign: 'center' }}>授权</th>
-                  <th style={{ width: 124 }}>节点地址</th>
-                  <th style={{ minWidth: 200 }}>名称 / 描述</th>
+                  <th style={{ width: 124 }}>
+                    <button
+                      type="button"
+                      className={`th-sort-btn ${sortPrefs.sortBy === 'nodeId' ? 'active' : ''}`}
+                      onClick={() => toggleColumnSort('nodeId')}
+                      title="点击按节点地址排序或切换升降序"
+                    >
+                      <span>节点地址</span>
+                      {renderSortIcon('nodeId')}
+                    </button>
+                  </th>
+                  <th style={{ minWidth: 200 }}>
+                    <button
+                      type="button"
+                      className={`th-sort-btn ${sortPrefs.sortBy === 'name' ? 'active' : ''}`}
+                      onClick={() => toggleColumnSort('name')}
+                      title="点击按名称 / 描述排序或切换升降序"
+                    >
+                      <span>名称 / 描述</span>
+                      {renderSortIcon('name')}
+                    </button>
+                  </th>
                   <th style={{ minWidth: 165 }}>状态 / 离线时长</th>
                   <th style={{ minWidth: 185 }}>托管 IP</th>
                   <th style={{ minWidth: 150 }}>物理 IP / 版本</th>

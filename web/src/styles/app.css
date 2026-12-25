@@ -788,6 +788,28 @@ a:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: color 0.14s;
+}
+
+.th-sort-btn:hover,
+.th-sort-btn.active {
+  color: var(--text-primary);
+}
+
+.th-sort-btn.active {
+  color: var(--accent-text);
+}
+
 .table td {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);

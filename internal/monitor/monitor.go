@@ -255,8 +255,9 @@ func (s *Service) SyncOnce(ctx context.Context) {
 	}
 	rows.Close()
 
+	peerNamesSupported := ctrlStatus != nil && ctrlStatus.PeerNamesSupported
 	for _, nwid := range nwids {
-		extFromMembers := s.reconcileNetwork(ctx, nwid, status.Address, nowMs, peersByAddr, logEnabled, logConnChanges)
+		extFromMembers := s.reconcileNetwork(ctx, nwid, status.Address, nowMs, peersByAddr, logEnabled, logConnChanges, peerNamesSupported)
 		if extFromMembers {
 			extendedDetected = true
 		}
@@ -289,6 +290,7 @@ func (s *Service) ReconcileNetworkSync(ctx context.Context, nwid string) {
 	if err != nil {
 		return
 	}
+	ctrlStatus, _ := s.zt.ControllerStatus(ctx)
 	peers, err := s.zt.Peers(ctx)
 	if err != nil {
 		return
@@ -303,7 +305,7 @@ func (s *Service) ReconcileNetworkSync(ctx context.Context, nwid string) {
 	}
 	var le, lcc int
 	_ = s.store.DB.QueryRow(`SELECT member_status_log_enabled, member_status_log_connection_changes FROM global_settings WHERE id = 1`).Scan(&le, &lcc)
-	s.reconcileNetwork(ctx, nwid, status.Address, nowMs, peersByAddr, le == 1, lcc == 1)
+	s.reconcileNetwork(ctx, nwid, status.Address, nowMs, peersByAddr, le == 1, lcc == 1, ctrlStatus != nil && ctrlStatus.PeerNamesSupported)
 }
 
 func (s *Service) reconcileNetwork(
@@ -314,6 +316,7 @@ func (s *Service) reconcileNetwork(
 	peersByAddr map[string]*ztclient.Peer,
 	logEnabled bool,
 	logConnChanges bool,
+	peerNamesSupported bool,
 ) bool {
 	ctrlMembers, err := s.zt.ListMembersBulk(ctx, nwid)
 	if err != nil {
@@ -324,6 +327,7 @@ func (s *Service) reconcileNetwork(
 	type dbRow struct {
 		nodeID          string
 		name            string
+		description     string
 		authorized      bool
 		deleted         bool
 		ipJSON          string
@@ -340,7 +344,7 @@ func (s *Service) reconcileNetwork(
 	}
 	existing := make(map[string]dbRow)
 	rows, err := s.store.DB.QueryContext(ctx, `
-		SELECT node_id, name, authorized, deleted, ip_assignments_json,
+		SELECT node_id, name, description, authorized, deleted, ip_assignments_json,
 		       last_seen_ms, last_online_at_ms, last_offline_at_ms,
 		       con_status, physical_address, latency, v_major, v_minor, v_rev, revision
 		FROM network_members WHERE nwid = ?
@@ -349,7 +353,7 @@ func (s *Service) reconcileNetwork(
 		for rows.Next() {
 			var r dbRow
 			var authInt, delInt int
-			if rows.Scan(&r.nodeID, &r.name, &authInt, &delInt, &r.ipJSON,
+			if rows.Scan(&r.nodeID, &r.name, &r.description, &authInt, &delInt, &r.ipJSON,
 				&r.lastSeenMs, &r.lastOnlineMs, &r.lastOfflineMs,
 				&r.conStatus, &r.physicalAddress, &r.latency, &r.vMajor, &r.vMinor, &r.vRev, &r.revision) == nil {
 				r.authorized = authInt == 1
@@ -435,7 +439,7 @@ func (s *Service) reconcileNetwork(
 			}
 			_, err := s.store.DB.ExecContext(ctx, `
 				INSERT OR IGNORE INTO network_members (
-					nwid, node_id, name, authorized, deleted,
+					nwid, node_id, name, description, authorized, deleted,
 					ip_assignments_json, no_auto_assign_ips, active_bridge,
 					tags_json, capabilities_json, revision,
 					v_major, v_minor, v_rev, v_proto,
@@ -443,8 +447,8 @@ func (s *Service) reconcileNetwork(
 					last_authorized_time_ms, last_deauthorized_time_ms,
 					con_status, physical_address, latency, creation_time_ms,
 					controller_raw_json, updated_at
-				) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, nwid, nodeID, cm.Name, boolToInt(cm.Authorized),
+				) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, nwid, nodeID, cm.Name, cm.Description, boolToInt(cm.Authorized),
 				string(ipBytes), boolToInt(cm.NoAutoAssignIPs), boolToInt(cm.ActiveBridge),
 				string(tagsBytes), string(capsBytes), cm.Revision,
 				vMajor, vMinor, vRev, cm.VProto,
@@ -467,6 +471,24 @@ func (s *Service) reconcileNetwork(
 				}
 			}
 		} else {
+			// Backfill member name & description stored in ZTONET SQLite into the
+			// ZeroTierOne controller so peers can receive node descriptions via protocol.
+			if !dbm.deleted {
+				metaPatch := map[string]any{}
+				if dbm.name != "" && cm.Name != dbm.name {
+					metaPatch["name"] = dbm.name
+				}
+				if peerNamesSupported && dbm.description != "" && cm.Description != dbm.description {
+					metaPatch["description"] = dbm.description
+				}
+				if len(metaPatch) > 0 {
+					if updated, err := s.zt.UpdateMember(ctx, nwid, nodeID, metaPatch); err == nil && updated != nil {
+						cm.Name = updated.Name
+						cm.Description = updated.Description
+					}
+				}
+			}
+
 			// Check whether anything actually changed before writing SQLite (minimizes disk I/O!).
 			ipStr := string(ipBytes)
 			changed := dbm.authorized != cm.Authorized ||
@@ -476,17 +498,23 @@ func (s *Service) reconcileNetwork(
 				dbm.physicalAddress != eval.PhysicalAddress ||
 				dbm.latency != eval.Latency ||
 				dbm.lastSeenMs != eval.LastSeenMs ||
-				dbm.vMajor != vMajor || dbm.vMinor != vMinor || dbm.vRev != vRev
+				dbm.vMajor != vMajor || dbm.vMinor != vMinor || dbm.vRev != vRev ||
+				(dbm.name == "" && cm.Name != "") ||
+				(dbm.description == "" && cm.Description != "")
 
 			if changed {
-				// Preserve custom DB name; adopt controller name only if DB name is blank.
+				// Preserve custom DB name/description; adopt controller values only if DB is blank.
 				resolvedName := dbm.name
 				if resolvedName == "" && cm.Name != "" {
 					resolvedName = cm.Name
 				}
+				resolvedDesc := dbm.description
+				if resolvedDesc == "" && cm.Description != "" {
+					resolvedDesc = cm.Description
+				}
 				_, _ = s.store.DB.ExecContext(ctx, `
 					UPDATE network_members SET
-						name = ?, authorized = ?,
+						name = ?, description = ?, authorized = ?,
 						ip_assignments_json = ?, no_auto_assign_ips = ?, active_bridge = ?,
 						tags_json = ?, capabilities_json = ?, revision = ?,
 						v_major = ?, v_minor = ?, v_rev = ?, v_proto = ?,
@@ -495,7 +523,7 @@ func (s *Service) reconcileNetwork(
 						con_status = ?, physical_address = ?, latency = ?,
 						controller_raw_json = ?, updated_at = ?
 					WHERE nwid = ? AND node_id = ?
-				`, resolvedName, boolToInt(cm.Authorized),
+				`, resolvedName, resolvedDesc, boolToInt(cm.Authorized),
 					ipStr, boolToInt(cm.NoAutoAssignIPs), boolToInt(cm.ActiveBridge),
 					string(tagsBytes), string(capsBytes), cm.Revision,
 					vMajor, vMinor, vRev, cm.VProto,

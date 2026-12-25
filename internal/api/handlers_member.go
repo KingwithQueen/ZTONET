@@ -71,16 +71,14 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 		FROM network_members
 		WHERE nwid = ? AND deleted = ?
 		ORDER BY
-		  CASE WHEN authorized = 0 THEN 0 ELSE 1 END,
 		  CASE con_status
 		    WHEN 'CONTROLLER' THEN 0
-		    WHEN 'DIRECT_LAN' THEN 1
-		    WHEN 'DIRECT_WAN' THEN 2
-		    WHEN 'RELAY' THEN 3
-		    ELSE 4
+		    WHEN 'DIRECT_LAN' THEN 0
+		    WHEN 'DIRECT_WAN' THEN 0
+		    WHEN 'RELAY' THEN 1
+		    ELSE 2
 		  END,
-		  last_seen_ms DESC,
-		  creation_time_ms DESC
+		  node_id ASC
 	`, nwid, delFlag)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询成员列表失败")
@@ -225,9 +223,10 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		NodeID     string `json:"nodeId"`
-		Name       string `json:"name"`
-		Authorized *bool  `json:"authorized"`
+		NodeID      string `json:"nodeId"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Authorized  *bool  `json:"authorized"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "参数格式错误")
@@ -243,10 +242,14 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		authVal = *req.Authorized
 	}
 
-	cm, err := s.zt.UpdateMember(r.Context(), nwid, nodeID, map[string]any{
+	addPatch := map[string]any{
 		"authorized": authVal,
 		"name":       strings.TrimSpace(req.Name),
-	})
+	}
+	if desc := strings.TrimSpace(req.Description); desc != "" {
+		addPatch["description"] = desc
+	}
+	cm, err := s.zt.UpdateMember(r.Context(), nwid, nodeID, addPatch)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "向控制器添加节点失败："+err.Error())
 		return
@@ -258,14 +261,15 @@ func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
 		ipBytes = []byte("[]")
 	}
 	_, _ = s.store.DB.Exec(`
-		INSERT INTO network_members (nwid, node_id, name, authorized, deleted, ip_assignments_json, creation_time_ms, updated_at)
-		VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+		INSERT INTO network_members (nwid, node_id, name, description, authorized, deleted, ip_assignments_json, creation_time_ms, updated_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
 		ON CONFLICT(nwid, node_id) DO UPDATE SET
 			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE network_members.name END,
+			description = CASE WHEN excluded.description != '' THEN excluded.description ELSE network_members.description END,
 			authorized = excluded.authorized,
 			deleted = 0,
 			updated_at = excluded.updated_at
-	`, nwid, nodeID, strings.TrimSpace(req.Name), boolToIntLocal(authVal), string(ipBytes), time.Now().UnixMilli(), now)
+	`, nwid, nodeID, strings.TrimSpace(req.Name), strings.TrimSpace(req.Description), boolToIntLocal(authVal), string(ipBytes), time.Now().UnixMilli(), now)
 
 	s.logAudit(r, u, acc.OrgID, nwid, "MEMBER_ADDED", nodeID, map[string]any{"authorized": authVal})
 	s.monitor.ReconcileNetworkSync(r.Context(), nwid)
@@ -312,6 +316,9 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name != nil {
 		ctrlPatch["name"] = strings.TrimSpace(*req.Name)
+	}
+	if req.Description != nil {
+		ctrlPatch["description"] = strings.TrimSpace(*req.Description)
 	}
 	if req.Tags != nil {
 		ctrlPatch["tags"] = req.Tags

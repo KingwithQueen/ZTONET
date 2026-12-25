@@ -54,7 +54,7 @@ func newMockZeroTier(nowMs int64) (*mockZeroTier, *httptest.Server) {
 		m.mu.Lock()
 		clk := m.clockMs
 		m.mu.Unlock()
-		writeJSON(w, 200, ztclient.ControllerStatus{Controller: true, APIVersion: 4, Clock: clk, DatabaseReady: true})
+		writeJSON(w, 200, ztclient.ControllerStatus{Controller: true, APIVersion: 4, Clock: clk, DatabaseReady: true, PeerNamesSupported: true})
 	})
 	mux.HandleFunc("GET /peer", func(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
@@ -489,5 +489,136 @@ func TestEndToEndRBACAndMemberAccuracy(t *testing.T) {
 	}, "https://zt.example.com/register?invite=xyz")
 	if defSubj != "[JVN 虚拟网络平台] 邀请您注册账号" {
 		t.Fatalf("expected restored default subject, got %q", defSubj)
+	}
+}
+
+func TestMemberStableOrderAndControllerDescriptionSync(t *testing.T) {
+	tmp := t.TempDir()
+	nowMs := time.Now().UnixMilli()
+	mockZT, ztSrv := newMockZeroTier(nowMs)
+	defer ztSrv.Close()
+
+	store, err := db.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	box, _ := crypto.NewBox("test-secret-key-32-bytes-minimum!!")
+	cfg := &config.Config{
+		DataDir:         tmp,
+		DBPath:          filepath.Join(tmp, "test.db"),
+		BackupDir:       filepath.Join(tmp, "backups"),
+		SecretKey:       "test-secret-key-32-bytes-minimum!!",
+		ZeroTierURL:     ztSrv.URL,
+		SessionTTLHours: 24,
+		PollIntervalSec: 10,
+	}
+	ztClient := ztclient.New(ztSrv.URL, "secret")
+	mon := monitor.New(store, ztClient, 10*time.Second)
+	srv := NewServer(cfg, store, box, ztClient, mon, "1.0.3-test")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, path string, body any, cookie *http.Cookie) (*http.Response, map[string]any) {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	resp, _ := doReq("POST", "/api/auth/setup", map[string]any{
+		"username": "root", "name": "超管", "email": "root@example.com", "password": "SuperPassword123!",
+	}, nil)
+	if resp.StatusCode != 201 {
+		t.Fatalf("setup failed: %d", resp.StatusCode)
+	}
+	cookie := resp.Cookies()[0]
+
+	resp, netRes := doReq("POST", "/api/networks", map[string]any{"name": "SortNet", "private": true}, cookie)
+	if resp.StatusCode != 201 {
+		t.Fatalf("create network failed: %d", resp.StatusCode)
+	}
+	nwid := netRes["nwid"].(string)
+
+	// Seed 4 members on controller: two direct online, one relay, one offline.
+	mockZT.mu.Lock()
+	mockZT.members[nwid]["2222222222"] = map[string]any{"id": "2222222222", "address": "2222222222", "nwid": nwid, "authorized": true, "ipAssignments": []string{"10.0.0.2"}}
+	mockZT.members[nwid]["1111111111"] = map[string]any{"id": "1111111111", "address": "1111111111", "nwid": nwid, "authorized": true, "ipAssignments": []string{"10.0.0.1"}}
+	mockZT.members[nwid]["3333333333"] = map[string]any{"id": "3333333333", "address": "3333333333", "nwid": nwid, "authorized": true, "ipAssignments": []string{"10.0.0.3"}}
+	mockZT.members[nwid]["0000000001"] = map[string]any{"id": "0000000001", "address": "0000000001", "nwid": nwid, "authorized": true, "ipAssignments": []string{"10.0.0.4"}}
+	mockZT.peers = []ztclient.Peer{
+		{Address: "2222222222", Latency: 5, Paths: []ztclient.PeerPath{{Address: "192.168.1.2/9993", Active: true, Preferred: true, LastReceive: nowMs - 1000}}},
+		{Address: "1111111111", Latency: 20, Paths: []ztclient.PeerPath{{Address: "1.2.3.4/9993", Active: true, Preferred: true, LastReceive: nowMs - 5000}}},
+		{Address: "3333333333", Latency: -1, Paths: []ztclient.PeerPath{}},
+	}
+	mockZT.mu.Unlock()
+
+	mon.SyncOnce(t.Context())
+
+	// Check deterministic order: direct (1111111111, 2222222222) -> relay (3333333333) -> offline (0000000001).
+	// Even though 2222222222 has newer lastReceive and is LAN vs WAN, node_id ASC stays stable!
+	resp, mRes := doReq("GET", "/api/networks/"+nwid+"/members", nil, cookie)
+	if resp.StatusCode != 200 {
+		t.Fatalf("list members failed: %d", resp.StatusCode)
+	}
+	mems := mRes["members"].([]any)
+	gotOrder := []string{}
+	for _, it := range mems {
+		gotOrder = append(gotOrder, it.(map[string]any)["nodeId"].(string))
+	}
+	wantOrder := []string{"1111111111", "2222222222", "3333333333", "0000000001"}
+	if strings.Join(gotOrder, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("unexpected member order: got=%v want=%v", gotOrder, wantOrder)
+	}
+
+	// Update name and description via ZTONET API -> must propagate BOTH to ZeroTierOne controller.
+	resp, _ = doReq("PUT", "/api/networks/"+nwid+"/members/1111111111", map[string]any{
+		"name":        "北京主节点",
+		"description": "核心网关",
+	}, cookie)
+	if resp.StatusCode != 200 {
+		t.Fatalf("update member failed: %d", resp.StatusCode)
+	}
+	mockZT.mu.Lock()
+	c1 := mockZT.members[nwid]["1111111111"]
+	gotName, _ := c1["name"].(string)
+	gotDesc, _ := c1["description"].(string)
+	mockZT.mu.Unlock()
+	if gotName != "北京主节点" || gotDesc != "核心网关" {
+		t.Fatalf("expected controller to receive name & description, got name=%q desc=%q", gotName, gotDesc)
+	}
+
+	// Simulate an existing SQLite row that has name & description not yet present on controller -> SyncOnce must backfill!
+	_, err = store.DB.Exec(`UPDATE network_members SET name = ?, description = ? WHERE nwid = ? AND node_id = ?`, "上海备机", "灾备节点", nwid, "2222222222")
+	if err != nil {
+		t.Fatalf("seed db name/desc: %v", err)
+	}
+	mon.SyncOnce(t.Context())
+	mockZT.mu.Lock()
+	c2 := mockZT.members[nwid]["2222222222"]
+	gotName2, _ := c2["name"].(string)
+	gotDesc2, _ := c2["description"].(string)
+	mockZT.mu.Unlock()
+	if gotName2 != "上海备机" || gotDesc2 != "灾备节点" {
+		t.Fatalf("expected SyncOnce backfill to controller, got name=%q desc=%q", gotName2, gotDesc2)
 	}
 }

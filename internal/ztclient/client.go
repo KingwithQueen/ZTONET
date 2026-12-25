@@ -42,6 +42,8 @@ type ControllerStatus struct {
 	DatabaseReady bool  `json:"databaseReady"`
 	// Optional telemetry extension marker from patches/zerotier-one-telemetry.patch
 	TelemetryExtended bool `json:"telemetryExtended,omitempty"`
+	// Optional peer-names extension marker from JVN ZeroTierOne builds
+	PeerNamesSupported bool `json:"peerNamesSupported,omitempty"`
 }
 
 // PeerPath maps an entry in ZeroTierOne GET /peer -> paths[].
@@ -72,6 +74,9 @@ type Peer struct {
 	// Optional extended field (from patches/zerotier-one-telemetry.patch):
 	// exact Peer::lastReceive() ms timestamp covering both direct & relayed packets!
 	LastReceive int64 `json:"lastReceive,omitempty"`
+	// Optional peer name/description populated by JVN ZeroTierOne builds
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 // Route represents a ZeroTier managed route.
@@ -153,6 +158,7 @@ type ControllerMember struct {
 	Address              string    `json:"address"`
 	NWID                 string    `json:"nwid"`
 	Name                 string    `json:"name,omitempty"`
+	Description          string    `json:"description,omitempty"`
 	Identity             string    `json:"identity,omitempty"`
 	Authorized           bool      `json:"authorized"`
 	ActiveBridge         bool      `json:"activeBridge"`
